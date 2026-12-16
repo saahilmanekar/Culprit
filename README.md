@@ -1,2 +1,2 @@
 # Culprit
-A background monitor for macOS that records process and system activity and explains what caused each slowdown. It detects when the system is degraded, identifies the responsible processes, and flags orphaned developer processes. Built in Rust, runs locally, and exposes results through a CLI, a local dashboard, and an MCP server.
+A background monitor for developer Macs that records process and memory activity and explains what caused each slowdown. It groups processes by coding-agent session and project, identifies the workload that triggered memory pressure, and flags processes left behind by ended sessions. Built in Rust, runs locally without root, and exposes results through a CLI, a menu bar app, and an MCP server.
