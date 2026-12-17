@@ -1,0 +1,10 @@
+[package]
+name = "culprit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+culprit-core.workspace = true
+culprit-macos.workspace = true
