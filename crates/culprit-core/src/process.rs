@@ -9,6 +9,30 @@ pub struct ProcessId {
     pub started_at_us: u64,
 }
 
+/// One process as seen in a single scan.
+///
+/// macOS hides memory and CPU time for other users' processes. Those fields are
+/// `None` then, never zero, so hidden usage is never mistaken for no usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSample {
+    pub id: ProcessId,
+    pub parent_pid: i32,
+    pub user_id: u32,
+    pub name: String,
+    pub zombie: bool,
+    /// Bytes, as Activity Monitor's Memory column counts them.
+    pub footprint: Option<u64>,
+    /// Nanoseconds of user and system time since the process started.
+    pub cpu_ns: Option<u64>,
+}
+
+/// How many processes macOS allows at once. Zombies count towards both limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessLimits {
+    pub total: u32,
+    pub per_user: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

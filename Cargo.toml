@@ -11,5 +11,6 @@ repository = "https://github.com/saahilmanekar/Culprit"
 [workspace.dependencies]
 culprit-core = { path = "crates/culprit-core" }
 culprit-macos = { path = "crates/culprit-macos" }
+libc = "0.2"
 libproc = "0.15"
 mach2 = "0.8"
