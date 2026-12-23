@@ -7,5 +7,6 @@ repository.workspace = true
 
 [dependencies]
 culprit-core.workspace = true
+libc.workspace = true
 libproc.workspace = true
 mach2.workspace = true
