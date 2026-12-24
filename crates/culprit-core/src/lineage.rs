@@ -1,18 +1,34 @@
 use crate::agents::is_agent;
-use crate::process::{ProcessId, ProcessSample};
+use crate::process::{ProcessId, ProcessSample, Reading};
 use std::collections::HashMap;
+
+/// A sum over the processes we could read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Total {
+    /// `None` if we couldn't read any of them.
+    pub amount: Option<u64>,
+    /// How many processes the amount covers.
+    pub measured: usize,
+}
+
+impl Total {
+    fn add(&mut self, reading: Option<Reading>) {
+        if let Some(reading) = reading {
+            self.amount = Some(self.amount.unwrap_or(0) + reading.value);
+            self.measured += 1;
+        }
+    }
+}
 
 /// What one session is using right now, added up over its running processes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionTotals {
     pub processes: usize,
     pub zombies: usize,
-    /// Processes whose usage we could read. The totals only cover these.
-    pub measured: usize,
-    /// Bytes, or `None` if we couldn't read any process.
-    pub footprint: Option<u64>,
-    /// `None` if we couldn't read any process.
-    pub cpu_ns: Option<u64>,
+    /// Bytes.
+    pub footprint: Total,
+    /// Only what the processes used themselves, not `children_cpu_ns`.
+    pub cpu_ns: Total,
 }
 
 /// The processes from one scan, linked by who started whom.
@@ -80,13 +96,8 @@ impl ProcessTree {
             if process.zombie {
                 totals.zombies += 1;
             }
-            if let Some(footprint) = process.footprint {
-                totals.measured += 1;
-                totals.footprint = Some(totals.footprint.unwrap_or(0) + footprint);
-            }
-            if let Some(cpu_ns) = process.cpu_ns {
-                totals.cpu_ns = Some(totals.cpu_ns.unwrap_or(0) + cpu_ns);
-            }
+            totals.footprint.add(process.footprint);
+            totals.cpu_ns.add(process.cpu_ns);
         }
         sessions
     }
@@ -95,6 +106,7 @@ impl ProcessTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::Source;
 
     fn process(name: &str, pid: i32, parent_pid: i32, started_at_us: u64) -> ProcessSample {
         ProcessSample {
@@ -106,6 +118,7 @@ mod tests {
             zombie: false,
             footprint: None,
             cpu_ns: None,
+            children_cpu_ns: None,
         }
     }
 
@@ -116,10 +129,17 @@ mod tests {
         }
     }
 
+    fn reading(value: u64) -> Option<Reading> {
+        Some(Reading {
+            value,
+            source: Source::PidRusage,
+        })
+    }
+
     fn using(footprint: u64, cpu_ns: u64, process: ProcessSample) -> ProcessSample {
         ProcessSample {
-            footprint: Some(footprint),
-            cpu_ns: Some(cpu_ns),
+            footprint: reading(footprint),
+            cpu_ns: reading(cpu_ns),
             ..process
         }
     }
@@ -236,9 +256,14 @@ mod tests {
         let expected = SessionTotals {
             processes: 3,
             zombies: 0,
-            measured: 3,
-            footprint: Some(1_305),
-            cpu_ns: Some(41),
+            footprint: Total {
+                amount: Some(1_305),
+                measured: 3,
+            },
+            cpu_ns: Total {
+                amount: Some(41),
+                measured: 3,
+            },
         };
         assert_eq!(
             tree.session_totals(),
@@ -256,8 +281,8 @@ mod tests {
 
         let totals = tree.session_totals();
         assert_eq!(totals.len(), 2);
-        assert_eq!(totals[&first.id].footprint, Some(1_300));
-        assert_eq!(totals[&second.id].footprint, Some(600));
+        assert_eq!(totals[&first.id].footprint.amount, Some(1_300));
+        assert_eq!(totals[&second.id].footprint.amount, Some(600));
     }
 
     #[test]
@@ -272,7 +297,7 @@ mod tests {
         let totals = &tree.session_totals()[&claude.id];
         assert_eq!(totals.processes, 2);
         assert_eq!(totals.zombies, 1);
-        assert_eq!(totals.measured, 1);
+        assert_eq!(totals.footprint.measured, 1);
     }
 
     #[test]
@@ -287,9 +312,14 @@ mod tests {
         let expected = SessionTotals {
             processes: 5,
             zombies: 0,
-            measured: 4,
-            footprint: Some(1_325),
-            cpu_ns: Some(43),
+            footprint: Total {
+                amount: Some(1_325),
+                measured: 4,
+            },
+            cpu_ns: Total {
+                amount: Some(43),
+                measured: 4,
+            },
         };
         assert_eq!(tree.session_totals()[&claude.id], expected);
     }
@@ -302,8 +332,71 @@ mod tests {
 
         let totals = &tree.session_totals()[&claude.id];
         assert_eq!(totals.processes, 2);
-        assert_eq!(totals.measured, 0);
-        assert_eq!(totals.footprint, None);
-        assert_eq!(totals.cpu_ns, None);
+        assert_eq!(totals.footprint.amount, None);
+        assert_eq!(totals.footprint.measured, 0);
+        assert_eq!(totals.cpu_ns.amount, None);
+        assert_eq!(totals.cpu_ns.measured, 0);
+    }
+
+    #[test]
+    fn counts_memory_and_cpu_separately() {
+        let claude = using(400, 10, agent(60, 1, 200));
+        let no_cpu = ProcessSample {
+            cpu_ns: None,
+            ..using(900, 0, process("node", 70, 60, 300))
+        };
+        let also_no_cpu = ProcessSample {
+            cpu_ns: None,
+            ..using(50, 0, process("git", 75, 60, 350))
+        };
+        let no_memory = ProcessSample {
+            footprint: None,
+            ..using(0, 30, process("zsh", 80, 60, 400))
+        };
+        let tree = ProcessTree::new(vec![claude.clone(), no_cpu, also_no_cpu, no_memory]);
+
+        let totals = &tree.session_totals()[&claude.id];
+        assert_eq!(totals.footprint.amount, Some(1_350));
+        assert_eq!(totals.footprint.measured, 3);
+        assert_eq!(totals.cpu_ns.amount, Some(40));
+        assert_eq!(totals.cpu_ns.measured, 2);
+    }
+
+    #[test]
+    fn zero_is_different_from_unavailable() {
+        let zero_memory = ProcessSample {
+            footprint: reading(0),
+            ..agent(60, 1, 200)
+        };
+        let zero_cpu = ProcessSample {
+            cpu_ns: reading(0),
+            ..agent(70, 1, 300)
+        };
+        let tree = ProcessTree::new(vec![zero_memory.clone(), zero_cpu.clone()]);
+
+        let zero = Total {
+            amount: Some(0),
+            measured: 1,
+        };
+        let unavailable = Total {
+            amount: None,
+            measured: 0,
+        };
+        let totals = tree.session_totals();
+        assert_eq!(totals[&zero_memory.id].footprint, zero);
+        assert_eq!(totals[&zero_memory.id].cpu_ns, unavailable);
+        assert_eq!(totals[&zero_cpu.id].footprint, unavailable);
+        assert_eq!(totals[&zero_cpu.id].cpu_ns, zero);
+    }
+
+    #[test]
+    fn childrens_cpu_stays_out_of_the_total() {
+        let claude = ProcessSample {
+            children_cpu_ns: reading(5_000),
+            ..using(400, 10, agent(60, 1, 200))
+        };
+        let tree = ProcessTree::new(vec![claude.clone()]);
+
+        assert_eq!(tree.session_totals()[&claude.id].cpu_ns.amount, Some(10));
     }
 }

@@ -1,6 +1,6 @@
-use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample};
+use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample, Reading, Source};
 use libproc::kinfo::KProcInfo;
-use libproc::pid_rusage::{RUsageInfoV0, pidrusage};
+use libproc::pid_rusage::{RUsageInfoV1, pidrusage};
 use libproc::proc_pid::{self, kproc_info_raw};
 use libproc::processes::{ProcFilter, pids_by_type};
 use mach2::kern_return::KERN_SUCCESS;
@@ -64,12 +64,17 @@ fn read(pid: i32, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> 
         Err(_) => KProcInfo::from(&info).comm,
     };
 
-    let (footprint, cpu_ns) = match pidrusage::<RUsageInfoV0>(pid) {
-        Ok(usage) => (
-            Some(usage.ri_phys_footprint),
-            Some(cpu_time_ns(&usage, timebase)),
-        ),
-        Err(_) => (None, None),
+    let (footprint, cpu_ns, children_cpu_ns) = match pidrusage::<RUsageInfoV1>(pid) {
+        Ok(usage) => {
+            let own_ticks = usage.ri_user_time + usage.ri_system_time;
+            let children_ticks = usage.ri_child_user_time + usage.ri_child_system_time;
+            (
+                from_rusage(usage.ri_phys_footprint),
+                from_rusage(ticks_to_ns(own_ticks, timebase)),
+                from_rusage(ticks_to_ns(children_ticks, timebase)),
+            )
+        }
+        Err(_) => (None, None, None),
     };
 
     let start = info.kp_proc.p_un;
@@ -86,6 +91,14 @@ fn read(pid: i32, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> 
         zombie: info.kp_proc.p_stat == ZOMBIE,
         footprint,
         cpu_ns,
+        children_cpu_ns,
+    })
+}
+
+fn from_rusage(value: u64) -> Option<Reading> {
+    Some(Reading {
+        value,
+        source: Source::PidRusage,
     })
 }
 
@@ -99,7 +112,6 @@ fn timebase() -> mach_timebase_info_data_t {
     timebase
 }
 
-fn cpu_time_ns(usage: &RUsageInfoV0, timebase: mach_timebase_info_data_t) -> u64 {
-    let ticks = usage.ri_user_time + usage.ri_system_time;
+fn ticks_to_ns(ticks: u64, timebase: mach_timebase_info_data_t) -> u64 {
     ticks * timebase.numer as u64 / timebase.denom as u64
 }
