@@ -9,10 +9,24 @@ pub struct ProcessId {
     pub started_at_us: u64,
 }
 
+/// The macOS call a reading came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `proc_pid_rusage`, which only works on the user's own processes.
+    PidRusage,
+}
+
+/// A measured number and where it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reading {
+    pub value: u64,
+    pub source: Source,
+}
+
 /// One process as seen in a single scan.
 ///
-/// macOS hides memory and CPU time for other users' processes. Those fields are
-/// `None` then, never zero, so hidden usage is never mistaken for no usage.
+/// A reading is `None` when macOS wouldn't give it to us, never zero, so hidden usage
+/// is never mistaken for no usage. Each one can be missing on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSample {
     pub id: ProcessId,
@@ -23,9 +37,12 @@ pub struct ProcessSample {
     pub path: Option<String>,
     pub zombie: bool,
     /// Bytes, as Activity Monitor's Memory column counts them.
-    pub footprint: Option<u64>,
+    pub footprint: Option<Reading>,
     /// Nanoseconds of user and system time since the process started.
-    pub cpu_ns: Option<u64>,
+    pub cpu_ns: Option<Reading>,
+    /// Nanoseconds used by children that exited and were reaped, including their own
+    /// children. Don't add it to `cpu_ns`: it repeats time we saw while they were running.
+    pub children_cpu_ns: Option<Reading>,
 }
 
 /// How many processes macOS allows at once. Zombies count towards both limits.

@@ -48,14 +48,14 @@ fn main() {
             zombies += 1;
         }
         if sample.id.pid == own_pid {
-            own_cpu_ns = sample.cpu_ns.unwrap_or_default();
+            own_cpu_ns = sample.cpu_ns.map_or(0, |cpu| cpu.value);
             own_user = sample.user_id;
         }
 
         let (memory, cpu) = match (sample.footprint, sample.cpu_ns) {
-            (Some(bytes), Some(cpu_ns)) => (
-                format!("{} MB", bytes / MB),
-                format!("{:.1} s", cpu_ns as f64 / 1e9),
+            (Some(footprint), Some(cpu)) => (
+                format!("{} MB", footprint.value / MB),
+                format!("{:.1} s", cpu.value as f64 / 1e9),
             ),
             _ => {
                 no_usage += 1;

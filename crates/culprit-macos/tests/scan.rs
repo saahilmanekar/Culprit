@@ -1,7 +1,8 @@
 //! These run against the real Mac, so they check what macOS actually reports.
 
-use culprit_core::process::ProcessSample;
+use culprit_core::process::{ProcessSample, Reading};
 use culprit_macos::process::{limits, scan};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::parent_id;
 use std::path::Path;
@@ -18,6 +19,11 @@ fn number_from(program: &str, args: &[&str]) -> u32 {
     let output = Command::new(program).args(args).output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     text.trim().parse().unwrap()
+}
+
+/// Turns a CPU reading into seconds.
+fn seconds(cpu_ns: Option<Reading>) -> f64 {
+    cpu_ns.expect("CPU time should be readable").value as f64 / 1e9
 }
 
 /// Seconds of CPU time a process has used, according to `ps`, which prints it as "0:01.21".
@@ -40,8 +46,8 @@ fn finds_itself() {
     let me = find(&first, own_pid).expect("the test process should be in the scan");
     assert_eq!(me.parent_pid, parent_id() as i32);
     assert_eq!(me.user_id, number_from("id", &["-u"]));
-    assert!(me.footprint.is_some_and(|bytes| bytes > 0));
-    assert!(me.cpu_ns.is_some_and(|ns| ns > 0));
+    assert!(me.footprint.is_some_and(|footprint| footprint.value > 0));
+    assert!(me.cpu_ns.is_some_and(|cpu| cpu.value > 0));
     assert_eq!(find(&second, own_pid).unwrap().id, me.id);
 }
 
@@ -76,8 +82,7 @@ fn cpu_time_matches_ps() {
     child.wait().unwrap();
 
     assert!(paused.success());
-    let cpu_ns = find(&samples, pid).unwrap().cpu_ns.unwrap();
-    let from_scan = cpu_ns as f64 / 1e9;
+    let from_scan = seconds(find(&samples, pid).unwrap().cpu_ns);
     assert!(
         from_ps > 0.5,
         "only used {from_ps} s, too little to compare"
@@ -86,6 +91,50 @@ fn cpu_time_matches_ps() {
         (from_scan - from_ps).abs() < 0.05,
         "scan says {from_scan} s, ps says {from_ps} s"
     );
+}
+
+// The shell starts a busy child, then pauses it and reaps it when we send a line.
+#[test]
+fn childs_cpu_moves_to_its_parent_once_reaped() {
+    let script = "yes > /dev/null & read _; kill -STOP $!; echo paused; \
+                  read _; kill -KILL $!; wait $!; echo reaped; read _";
+    let mut shell = Command::new("sh")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = shell.id() as i32;
+    let mut to_shell = shell.stdin.take().unwrap();
+    let mut from_shell = BufReader::new(shell.stdout.take().unwrap()).lines();
+
+    thread::sleep(Duration::from_millis(500));
+    to_shell.write_all(b"\n").unwrap();
+    assert_eq!(from_shell.next().unwrap().unwrap(), "paused");
+    let before = scan().unwrap();
+
+    to_shell.write_all(b"\n").unwrap();
+    assert_eq!(from_shell.next().unwrap().unwrap(), "reaped");
+    let after = scan().unwrap();
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+
+    let child = before
+        .iter()
+        .find(|sample| sample.parent_pid == pid && sample.name == "yes")
+        .expect("the busy child should be in the scan");
+    let used_by_child = seconds(child.cpu_ns);
+    assert!(used_by_child > 0.1, "only used {used_by_child} s");
+    assert_eq!(seconds(find(&before, pid).unwrap().children_cpu_ns), 0.0);
+
+    let given_to_parent = seconds(find(&after, pid).unwrap().children_cpu_ns);
+    assert!(
+        (given_to_parent - used_by_child).abs() < 0.05,
+        "the child used {used_by_child} s, its parent was given {given_to_parent} s"
+    );
+    let shells_own = seconds(find(&after, pid).unwrap().cpu_ns);
+    assert!(shells_own < 0.1, "the shell itself used {shells_own} s");
 }
 
 // Claude Code's `claude` command is a symlink, so this is how it looks in a scan.
@@ -133,6 +182,7 @@ fn hides_root_usage_instead_of_reporting_zero() {
     assert_eq!(launchd.name, "launchd");
     assert_eq!(launchd.footprint, None);
     assert_eq!(launchd.cpu_ns, None);
+    assert_eq!(launchd.children_cpu_ns, None);
 }
 
 #[test]
