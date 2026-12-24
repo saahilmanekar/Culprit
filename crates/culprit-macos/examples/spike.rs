@@ -42,7 +42,6 @@ fn main() {
     let mut own_user = 0;
     let mut zombies = 0;
     let mut no_usage = 0;
-    let mut visible_bytes = 0;
 
     for sample in &samples {
         if sample.zombie {
@@ -54,13 +53,10 @@ fn main() {
         }
 
         let (memory, cpu) = match (sample.footprint, sample.cpu_ns) {
-            (Some(bytes), Some(cpu_ns)) => {
-                visible_bytes += bytes;
-                (
-                    format!("{} MB", bytes / MB),
-                    format!("{:.1} s", cpu_ns as f64 / 1e9),
-                )
-            }
+            (Some(bytes), Some(cpu_ns)) => (
+                format!("{} MB", bytes / MB),
+                format!("{:.1} s", cpu_ns as f64 / 1e9),
+            ),
             _ => {
                 no_usage += 1;
                 (String::from("unavailable"), String::from("unavailable"))
@@ -99,8 +95,7 @@ fn main() {
     let (stats, page_size) = vm_stats();
     let app = (stats.internal_page_count - stats.purgeable_count) as u64 * page_size;
     let wired = stats.wire_count as u64 * page_size;
-    let compressed_stored = stats.compressor_page_count as u64 * page_size;
-    let compressed_original = stats.total_uncompressed_pages_in_compressor * page_size;
+    let compressed = stats.compressor_page_count as u64 * page_size;
 
     // These match Activity Monitor one by one. Its "Memory Used" is higher than their sum
     // because it also counts other memory, such as RAM reserved by macOS.
@@ -108,19 +103,8 @@ fn main() {
         "app {} + wired {} + compressed {} = {} MB",
         app / MB,
         wired / MB,
-        compressed_stored / MB,
-        (app + wired + compressed_stored) / MB
-    );
-
-    // Footprint counts compressed memory at its original size, so compare against that.
-    let process_memory = app + compressed_original;
-    let unattributed = process_memory.saturating_sub(visible_bytes);
-    println!(
-        "visible {} of {} MB of process memory ({:.0}%), unattributed {} MB",
-        visible_bytes / MB,
-        process_memory / MB,
-        visible_bytes as f64 / process_memory as f64 * 100.0,
-        unattributed / MB
+        compressed / MB,
+        (app + wired + compressed) / MB
     );
 
     println!(

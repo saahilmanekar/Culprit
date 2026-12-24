@@ -7,11 +7,12 @@ use std::collections::HashMap;
 pub struct SessionTotals {
     pub processes: usize,
     pub zombies: usize,
-    /// Processes whose usage macOS hides from us, so the totals are missing their share.
-    pub hidden: usize,
-    /// Bytes.
-    pub footprint: u64,
-    pub cpu_ns: u64,
+    /// Processes whose usage we could read. The totals only cover these.
+    pub measured: usize,
+    /// Bytes, or `None` if we couldn't read any process.
+    pub footprint: Option<u64>,
+    /// `None` if we couldn't read any process.
+    pub cpu_ns: Option<u64>,
 }
 
 /// The processes from one scan, linked by who started whom.
@@ -78,11 +79,14 @@ impl ProcessTree {
             totals.processes += 1;
             if process.zombie {
                 totals.zombies += 1;
-            } else if process.footprint.is_none() {
-                totals.hidden += 1;
             }
-            totals.footprint += process.footprint.unwrap_or(0);
-            totals.cpu_ns += process.cpu_ns.unwrap_or(0);
+            if let Some(footprint) = process.footprint {
+                totals.measured += 1;
+                totals.footprint = Some(totals.footprint.unwrap_or(0) + footprint);
+            }
+            if let Some(cpu_ns) = process.cpu_ns {
+                totals.cpu_ns = Some(totals.cpu_ns.unwrap_or(0) + cpu_ns);
+            }
         }
         sessions
     }
@@ -232,9 +236,9 @@ mod tests {
         let expected = SessionTotals {
             processes: 3,
             zombies: 0,
-            hidden: 0,
-            footprint: 1_305,
-            cpu_ns: 41,
+            measured: 3,
+            footprint: Some(1_305),
+            cpu_ns: Some(41),
         };
         assert_eq!(
             tree.session_totals(),
@@ -252,24 +256,54 @@ mod tests {
 
         let totals = tree.session_totals();
         assert_eq!(totals.len(), 2);
-        assert_eq!(totals[&first.id].footprint, 1_300);
-        assert_eq!(totals[&second.id].footprint, 600);
+        assert_eq!(totals[&first.id].footprint, Some(1_300));
+        assert_eq!(totals[&second.id].footprint, Some(600));
     }
 
     #[test]
-    fn counts_zombies_and_hidden_processes() {
+    fn counts_zombies() {
         let claude = using(400, 10, agent(60, 1, 200));
         let zombie = ProcessSample {
             zombie: true,
             ..process("node", 70, 60, 300)
         };
-        let hidden = process("sudo", 80, 60, 400);
-        let tree = ProcessTree::new(vec![claude.clone(), zombie, hidden]);
+        let tree = ProcessTree::new(vec![claude.clone(), zombie]);
 
         let totals = &tree.session_totals()[&claude.id];
-        assert_eq!(totals.processes, 3);
+        assert_eq!(totals.processes, 2);
         assert_eq!(totals.zombies, 1);
-        assert_eq!(totals.hidden, 1);
-        assert_eq!(totals.footprint, 400);
+        assert_eq!(totals.measured, 1);
+    }
+
+    #[test]
+    fn says_how_much_of_a_session_was_measured() {
+        let claude = using(400, 10, agent(60, 1, 200));
+        let zsh = using(5, 1, process("zsh", 65, 60, 300));
+        let node = using(900, 30, process("node", 70, 65, 400));
+        let git = using(20, 2, process("git", 75, 65, 500));
+        let unreadable = process("sudo", 80, 65, 600);
+        let tree = ProcessTree::new(vec![claude.clone(), zsh, node, git, unreadable]);
+
+        let expected = SessionTotals {
+            processes: 5,
+            zombies: 0,
+            measured: 4,
+            footprint: Some(1_325),
+            cpu_ns: Some(43),
+        };
+        assert_eq!(tree.session_totals()[&claude.id], expected);
+    }
+
+    #[test]
+    fn unreadable_session_is_unknown_not_zero() {
+        let claude = agent(60, 1, 200);
+        let node = process("node", 70, 60, 300);
+        let tree = ProcessTree::new(vec![claude.clone(), node]);
+
+        let totals = &tree.session_totals()[&claude.id];
+        assert_eq!(totals.processes, 2);
+        assert_eq!(totals.measured, 0);
+        assert_eq!(totals.footprint, None);
+        assert_eq!(totals.cpu_ns, None);
     }
 }
