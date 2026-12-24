@@ -64,18 +64,20 @@ fn read(pid: i32, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> 
         Err(_) => KProcInfo::from(&info).comm,
     };
 
-    let (footprint, cpu_ns, children_cpu_ns) = match pidrusage::<RUsageInfoV1>(pid) {
-        Ok(usage) => {
-            let own_ticks = usage.ri_user_time + usage.ri_system_time;
-            let children_ticks = usage.ri_child_user_time + usage.ri_child_system_time;
-            (
-                from_rusage(usage.ri_phys_footprint),
-                from_rusage(ticks_to_ns(own_ticks, timebase)),
-                from_rusage(ticks_to_ns(children_ticks, timebase)),
-            )
-        }
-        Err(_) => (None, None, None),
-    };
+    let (started_awake_ns, footprint, cpu_ns, children_cpu_ns) =
+        match pidrusage::<RUsageInfoV1>(pid) {
+            Ok(usage) => {
+                let own_ticks = usage.ri_user_time + usage.ri_system_time;
+                let children_ticks = usage.ri_child_user_time + usage.ri_child_system_time;
+                (
+                    Some(ticks_to_ns(usage.ri_proc_start_abstime, timebase)),
+                    from_rusage(usage.ri_phys_footprint),
+                    from_rusage(ticks_to_ns(own_ticks, timebase)),
+                    from_rusage(ticks_to_ns(children_ticks, timebase)),
+                )
+            }
+            Err(_) => (None, None, None, None),
+        };
 
     let start = info.kp_proc.p_un;
     Some(ProcessSample {
@@ -83,6 +85,7 @@ fn read(pid: i32, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> 
             pid,
             started_at_us: start.tv_sec as u64 * 1_000_000 + start.tv_usec as u64,
         },
+        started_awake_ns,
         parent_pid: info.kp_eproc.e_ppid,
         // The per-user process limit counts by real user ID.
         user_id: info.kp_eproc.e_pcred.p_ruid,

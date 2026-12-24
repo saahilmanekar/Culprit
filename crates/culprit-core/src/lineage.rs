@@ -111,6 +111,7 @@ mod tests {
     fn process(name: &str, pid: i32, parent_pid: i32, started_at_us: u64) -> ProcessSample {
         ProcessSample {
             id: ProcessId { pid, started_at_us },
+            started_awake_ns: None,
             parent_pid,
             user_id: 501,
             name: name.to_string(),

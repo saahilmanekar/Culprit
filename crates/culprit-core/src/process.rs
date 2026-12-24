@@ -1,3 +1,5 @@
+use crate::clock::Timestamp;
+
 /// A process, identified by its PID and start time.
 ///
 /// macOS reuses PIDs, so a PID alone can refer to different processes over time.
@@ -14,6 +16,9 @@ pub struct ProcessId {
 pub enum Source {
     /// `proc_pid_rusage`, which only works on the user's own processes.
     PidRusage,
+    /// A second source for tests, until there is a real one.
+    #[cfg(test)]
+    Test,
 }
 
 /// A measured number and where it came from.
@@ -30,6 +35,8 @@ pub struct Reading {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSample {
     pub id: ProcessId,
+    /// When it started, on the same clock as `Timestamp::awake_ns`.
+    pub started_awake_ns: Option<u64>,
     pub parent_pid: i32,
     pub user_id: u32,
     pub name: String,
@@ -43,6 +50,14 @@ pub struct ProcessSample {
     /// Nanoseconds used by children that exited and were reaped, including their own
     /// children. Don't add it to `cpu_ns`: it repeats time we saw while they were running.
     pub children_cpu_ns: Option<Reading>,
+}
+
+/// Every process on the Mac at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    /// Read just before the processes.
+    pub time: Timestamp,
+    pub processes: Vec<ProcessSample>,
 }
 
 /// How many processes macOS allows at once. Zombies count towards both limits.

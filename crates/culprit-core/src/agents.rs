@@ -27,6 +27,7 @@ mod tests {
                 pid: 60,
                 started_at_us: 100,
             },
+            started_awake_ns: None,
             parent_pid: 1,
             user_id: 501,
             name: "test".to_string(),
