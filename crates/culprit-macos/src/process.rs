@@ -34,7 +34,7 @@ pub fn limits() -> io::Result<ProcessLimits> {
 }
 
 /// Reads a macOS setting that is a single 4-byte number.
-fn read_setting(name: &CStr) -> io::Result<u32> {
+pub(crate) fn read_setting(name: &CStr) -> io::Result<u32> {
     let mut value: u32 = 0;
     let mut size = size_of::<u32>();
     // SAFETY: macOS writes at most `size` bytes into `value`, which is that big.
