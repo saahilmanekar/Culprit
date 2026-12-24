@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod clock;
+pub mod cpu;
 pub mod lineage;
 pub mod process;
 pub mod system;
