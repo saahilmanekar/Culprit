@@ -1,35 +1,9 @@
 use culprit_macos::process::{limits, scan};
-use mach2::host_info::HOST_VM_INFO64_COUNT;
-use mach2::kern_return::KERN_SUCCESS;
-use mach2::mach_host::host_statistics64;
-use mach2::mach_init::mach_host_self;
-use mach2::vm_page_size::vm_page_size;
-use mach2::vm_statistics::vm_statistics64_data_t;
+use culprit_macos::system;
 use std::time::Instant;
 
-// HOST_VM_INFO64 in macOS's <mach/host_info.h>. mach2 doesn't define it.
-const HOST_VM_INFO64: i32 = 4;
 // Activity Monitor counts a megabyte as 1024 × 1024 bytes.
 const MB: u64 = 1024 * 1024;
-
-/// System-wide memory counters, in pages, and the page size in bytes.
-fn vm_stats() -> (vm_statistics64_data_t, u64) {
-    let mut stats = vm_statistics64_data_t::default();
-    let mut count = HOST_VM_INFO64_COUNT;
-    // SAFETY: macOS writes at most `count` integers into `stats`, which holds that many.
-    let result = unsafe {
-        host_statistics64(
-            mach_host_self(),
-            HOST_VM_INFO64,
-            (&raw mut stats).cast(),
-            &mut count,
-        )
-    };
-    assert_eq!(result, KERN_SUCCESS, "macOS should report memory stats");
-    // SAFETY: macOS sets the page size before the program starts and never changes it.
-    let page_size = unsafe { vm_page_size } as u64;
-    (stats, page_size)
-}
 
 fn main() {
     let scan_started = Instant::now();
@@ -92,10 +66,12 @@ fn main() {
     );
     println!("memory and CPU unavailable for {no_usage} processes");
 
-    let (stats, page_size) = vm_stats();
-    let app = (stats.internal_page_count - stats.purgeable_count) as u64 * page_size;
-    let wired = stats.wire_count as u64 * page_size;
-    let compressed = stats.compressor_page_count as u64 * page_size;
+    let system = system::read();
+    let memory = system.memory.expect("macOS should report memory stats");
+    let pages = memory.gauges;
+    let app = (pages.internal - pages.purgeable) * memory.page_size;
+    let wired = pages.wired * memory.page_size;
+    let compressed = pages.compressor * memory.page_size;
 
     // These match Activity Monitor one by one. Its "Memory Used" is higher than their sum
     // because it also counts other memory, such as RAM reserved by macOS.
@@ -105,6 +81,14 @@ fn main() {
         wired / MB,
         compressed / MB,
         (app + wired + compressed) / MB
+    );
+
+    println!(
+        "pressure {:?}, swap used {:?} MB, load average {:?}, {:?} cores",
+        system.pressure,
+        system.swap_used.map(|bytes| bytes / MB),
+        system.load_average,
+        system.cores.map(|cores| cores.len())
     );
 
     println!(
