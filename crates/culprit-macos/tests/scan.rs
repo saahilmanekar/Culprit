@@ -2,10 +2,12 @@
 
 use culprit_core::process::ProcessSample;
 use culprit_macos::process::{limits, scan};
+use std::os::unix::fs::symlink;
 use std::os::unix::process::parent_id;
+use std::path::Path;
 use std::process::{self, Command};
-use std::thread;
 use std::time::Duration;
+use std::{fs, thread};
 
 fn find(samples: &[ProcessSample], pid: i32) -> Option<&ProcessSample> {
     samples.iter().find(|sample| sample.id.pid == pid)
@@ -42,6 +44,23 @@ fn child_has_us_as_parent() {
     let found = find(&samples, child.id() as i32).expect("the child should be in the scan");
     assert_eq!(found.parent_pid, process::id() as i32);
     assert_eq!(found.name, "sleep");
+}
+
+// Claude Code's `claude` command is a symlink, so this is how it looks in a scan.
+#[test]
+fn path_is_the_real_file_behind_a_symlink() {
+    let link = Path::new(env!("CARGO_TARGET_TMPDIR")).join("claude");
+    let _ = fs::remove_file(&link);
+    symlink("/bin/sleep", &link).unwrap();
+
+    let mut child = Command::new(&link).arg("10").spawn().unwrap();
+    let samples = scan().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let found = find(&samples, child.id() as i32).expect("the child should be in the scan");
+    assert_eq!(found.name, "sleep");
+    assert_eq!(found.path.as_deref(), Some("/bin/sleep"));
 }
 
 #[test]

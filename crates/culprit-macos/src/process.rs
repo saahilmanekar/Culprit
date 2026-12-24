@@ -82,6 +82,7 @@ fn read(pid: i32, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> 
         // The per-user process limit counts by real user ID.
         user_id: info.kp_eproc.e_pcred.p_ruid,
         name,
+        path: proc_pid::pidpath(pid).ok(),
         zombie: info.kp_proc.p_stat == ZOMBIE,
         footprint,
         cpu_ns,

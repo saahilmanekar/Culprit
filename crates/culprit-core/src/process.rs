@@ -19,6 +19,8 @@ pub struct ProcessSample {
     pub parent_pid: i32,
     pub user_id: u32,
     pub name: String,
+    /// The program's file. `None` for zombies and kernel_task.
+    pub path: Option<String>,
     pub zombie: bool,
     /// Bytes, as Activity Monitor's Memory column counts them.
     pub footprint: Option<u64>,
