@@ -173,7 +173,7 @@ fn core_ticks_follow_real_work() {
 fn reading_over_and_over_does_not_leak() {
     let footprint = || {
         let own_pid = process::id() as i32;
-        let samples = scan().unwrap();
+        let samples = scan().unwrap().processes;
         let me = samples.iter().find(|sample| sample.id.pid == own_pid);
         me.unwrap().footprint.unwrap().value as f64 / MB
     };

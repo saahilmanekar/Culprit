@@ -5,10 +5,15 @@ use std::collections::HashMap;
 
 const TICKS_PER_SECOND: f64 = 100.0;
 
+/// A new process can take a moment to show up in the process list, so one that started this
+/// long before a scan still counts as new. The longest delay we measured was 1.1 ms, on one Mac
+/// (Apple silicon, macOS 15.7).
+const LISTING_DELAY_NS: u64 = 10_000_000;
+
 /// Works out how many cores each process kept busy between two scans, where 1.0 is one
 /// core's full time. `None` means we can't tell, which is different from using no CPU.
 ///
-/// Only covers processes in the second scan, and leaves out the CPU of children that exited.
+/// Only covers processes in the second scan. For children that exited, see `ChildCpu`.
 pub fn process_rates(before: &Scan, after: &Scan) -> HashMap<ProcessId, Option<f64>> {
     let gap = gap(&before.time, &after.time);
     let earlier: HashMap<_, _> = before.processes.iter().map(|p| (p.id, p)).collect();
@@ -44,9 +49,15 @@ fn cpu_since(earlier: &ProcessSample, now: &ProcessSample) -> Option<u64> {
 /// If it started after that scan, everything it has used is new. If it was already running,
 /// the scan missed it, and we can't tell how much of its CPU time is new.
 fn cpu_if_new(process: &ProcessSample, last_scan: &Timestamp) -> Option<u64> {
-    let is_new = process.started_awake_ns? > last_scan.awake_ns;
     let used = process.cpu_ns?;
-    is_new.then_some(used.value)
+    started_after(process, last_scan).then_some(used.value)
+}
+
+/// Whether a process started after a scan, rather than being missed by it.
+pub(crate) fn started_after(process: &ProcessSample, scan: &Timestamp) -> bool {
+    process
+        .started_awake_ns
+        .is_some_and(|started| started + LISTING_DELAY_NS > scan.awake_ns)
 }
 
 /// Works out how busy each core was, from 0.0 to 1.0. Adding them up gives the number of
@@ -98,6 +109,7 @@ mod tests {
                 boot_id: Some("this boot".to_string()),
             },
             processes: processes.to_vec(),
+            exited_during: Vec::new(),
         }
     }
 
@@ -145,6 +157,13 @@ mod tests {
     fn new_process_counts_everything_since_it_started() {
         let mut new = process(1, SECOND);
         new.started_awake_ns = Some(101 * SECOND);
+        assert_eq!(rate(&scan(100, &[]), &scan(102, &[new])), Some(0.5));
+    }
+
+    #[test]
+    fn process_that_started_just_before_a_scan_is_new() {
+        let mut new = process(1, SECOND);
+        new.started_awake_ns = Some(100 * SECOND - 2_000_000);
         assert_eq!(rate(&scan(100, &[]), &scan(102, &[new])), Some(0.5));
     }
 

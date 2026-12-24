@@ -3,17 +3,11 @@
 use culprit_core::clock::gap;
 use culprit_core::cpu::{core_usage, process_rates};
 use culprit_core::process::{ProcessId, Scan};
-use culprit_macos::{clock, process, system};
+use culprit_macos::process::scan;
+use culprit_macos::system;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
-
-fn scan() -> Scan {
-    Scan {
-        time: clock::now().unwrap(),
-        processes: process::scan().unwrap(),
-    }
-}
 
 fn id_of(scan: &Scan, pid: u32) -> ProcessId {
     let mut processes = scan.processes.iter();
@@ -44,12 +38,12 @@ fn rate_matches_ps() {
 
     // Ask `ps` on both sides of each scan. What we measure has to be in between.
     let outer_start = cpu_seconds_from_ps(pid);
-    let before = scan();
+    let before = scan().unwrap();
     let cores_before = system::read().cores.unwrap();
     let inner_start = cpu_seconds_from_ps(pid);
     thread::sleep(Duration::from_millis(1500));
     let inner_end = cpu_seconds_from_ps(pid);
-    let after = scan();
+    let after = scan().unwrap();
     let cores_after = system::read().cores.unwrap();
     let outer_end = cpu_seconds_from_ps(pid);
     busy.kill().unwrap();
@@ -79,14 +73,14 @@ fn rate_matches_ps() {
 fn new_process_is_told_apart_from_a_missed_one() {
     let mut missed = start_busy_process();
     thread::sleep(Duration::from_millis(100));
-    let mut before = scan();
+    let mut before = scan().unwrap();
     // Pretend this scan didn't see it.
     let missed_id = id_of(&before, missed.id());
     before.processes.retain(|process| process.id != missed_id);
 
     let mut new = start_busy_process();
     thread::sleep(Duration::from_millis(500));
-    let after = scan();
+    let after = scan().unwrap();
     let new_id = id_of(&after, new.id());
     for process in [&mut missed, &mut new] {
         process.kill().unwrap();

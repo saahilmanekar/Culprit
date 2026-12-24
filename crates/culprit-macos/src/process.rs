@@ -1,28 +1,69 @@
-use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample, Reading, Source};
-use libproc::kinfo::KProcInfo;
+use crate::clock;
+use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample, Reading, Scan, Source};
+use libproc::kinfo::{KProcInfo, KinfoProc};
 use libproc::pid_rusage::{RUsageInfoV1, pidrusage};
 use libproc::proc_pid::{self, kproc_info_raw};
 use libproc::processes::{ProcFilter, pids_by_type};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::{io, ptr};
 
 // SZOMB in macOS's <sys/proc.h>.
 const ZOMBIE: i8 = 5;
 
-/// Reads every running process. Processes that exit during the scan are left out.
-pub fn scan() -> io::Result<Vec<ProcessSample>> {
+/// Reads every running process.
+pub fn scan() -> io::Result<Scan> {
+    let time = clock::now().ok_or_else(|| io::Error::other("couldn't read the clocks"))?;
     let timebase = timebase();
-    let pids = pids_by_type(ProcFilter::All)?;
 
-    let mut samples = Vec::new();
-    for pid in pids {
-        if let Some(sample) = read(pid as i32, timebase) {
-            samples.push(sample);
+    // List everything before reading any usage, so a child that's missing from the list has
+    // already added its CPU to its parent's counter.
+    let mut listed = Vec::new();
+    for pid in pids_by_type(ProcFilter::All)? {
+        // sysctl works for every process, unlike the libproc calls below.
+        if let Ok(info) = kproc_info_raw(pid as i32) {
+            listed.push(info);
         }
     }
-    Ok(samples)
+    sort_parents_first(&mut listed);
+
+    let mut processes = Vec::new();
+    let mut exited_during = Vec::new();
+    for info in &listed {
+        match read(info, timebase) {
+            Some(sample) => processes.push(sample),
+            None => exited_during.push(id_from(info)),
+        }
+    }
+    Ok(Scan {
+        time,
+        processes,
+        exited_during,
+    })
+}
+
+/// Puts parents before their children. If we read a child first, it could exit before we got
+/// to its parent, and we'd see its CPU in both.
+fn sort_parents_first(listed: &mut [KinfoProc]) {
+    let parents: HashMap<i32, i32> = listed
+        .iter()
+        .map(|info| (info.kp_proc.p_pid, info.kp_eproc.e_ppid))
+        .collect();
+    listed.sort_by_cached_key(|info| {
+        let mut pid = info.kp_proc.p_pid;
+        let mut depth = 0;
+        // kernel_task is its own parent.
+        while let Some(&parent) = parents.get(&pid)
+            && parent != pid
+            && depth < parents.len()
+        {
+            pid = parent;
+            depth += 1;
+        }
+        depth
+    });
 }
 
 /// Reads how many processes macOS allows at once.
@@ -53,15 +94,21 @@ pub(crate) fn read_setting(name: &CStr) -> io::Result<u32> {
     Ok(value)
 }
 
-/// Reads one process, or returns `None` if it has already exited.
-fn read(pid: i32, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> {
-    // sysctl works for every process, unlike the libproc calls below.
-    let info = kproc_info_raw(pid).ok()?;
+fn id_from(info: &KinfoProc) -> ProcessId {
+    let start = info.kp_proc.p_un;
+    ProcessId {
+        pid: info.kp_proc.p_pid,
+        started_at_us: start.tv_sec as u64 * 1_000_000 + start.tv_usec as u64,
+    }
+}
 
+/// Reads one process, or returns `None` if it has exited since it was listed.
+fn read(info: &KinfoProc, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> {
+    let pid = info.kp_proc.p_pid;
     let name = match proc_pid::name(pid) {
         Ok(name) => name,
         // Other users' processes only give the short name, up to 16 characters.
-        Err(_) => KProcInfo::from(&info).comm,
+        Err(_) => KProcInfo::from(info).comm,
     };
 
     let (started_awake_ns, footprint, cpu_ns, children_cpu_ns) =
@@ -76,15 +123,15 @@ fn read(pid: i32, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> 
                     from_rusage(ticks_to_ns(children_ticks, timebase)),
                 )
             }
-            Err(_) => (None, None, None, None),
+            // Either it's another user's process, or it's gone.
+            Err(_) => {
+                kproc_info_raw(pid).ok()?;
+                (None, None, None, None)
+            }
         };
 
-    let start = info.kp_proc.p_un;
     Some(ProcessSample {
-        id: ProcessId {
-            pid,
-            started_at_us: start.tv_sec as u64 * 1_000_000 + start.tv_usec as u64,
-        },
+        id: id_from(info),
         started_awake_ns,
         parent_pid: info.kp_eproc.e_ppid,
         // The per-user process limit counts by real user ID.
