@@ -40,8 +40,8 @@ fn cpu_seconds_from_ps(pid: i32) -> f64 {
 #[test]
 fn finds_itself() {
     let own_pid = process::id() as i32;
-    let first = scan().unwrap();
-    let second = scan().unwrap();
+    let first = scan().unwrap().processes;
+    let second = scan().unwrap().processes;
 
     let me = find(&first, own_pid).expect("the test process should be in the scan");
     assert_eq!(me.parent_pid, parent_id() as i32);
@@ -54,7 +54,7 @@ fn finds_itself() {
 #[test]
 fn child_has_us_as_parent() {
     let mut child = Command::new("sleep").arg("10").spawn().unwrap();
-    let samples = scan().unwrap();
+    let samples = scan().unwrap().processes;
     child.kill().unwrap();
     child.wait().unwrap();
 
@@ -76,7 +76,7 @@ fn cpu_time_matches_ps() {
         .args(["-STOP", &pid.to_string()])
         .status()
         .unwrap();
-    let samples = scan().unwrap();
+    let samples = scan().unwrap().processes;
     let from_ps = cpu_seconds_from_ps(pid);
     child.kill().unwrap();
     child.wait().unwrap();
@@ -112,11 +112,11 @@ fn childs_cpu_moves_to_its_parent_once_reaped() {
     thread::sleep(Duration::from_millis(500));
     to_shell.write_all(b"\n").unwrap();
     assert_eq!(from_shell.next().unwrap().unwrap(), "paused");
-    let before = scan().unwrap();
+    let before = scan().unwrap().processes;
 
     to_shell.write_all(b"\n").unwrap();
     assert_eq!(from_shell.next().unwrap().unwrap(), "reaped");
-    let after = scan().unwrap();
+    let after = scan().unwrap().processes;
     shell.kill().unwrap();
     shell.wait().unwrap();
 
@@ -145,7 +145,7 @@ fn path_is_the_real_file_behind_a_symlink() {
     symlink("/bin/sleep", &link).unwrap();
 
     let mut child = Command::new(&link).arg("10").spawn().unwrap();
-    let samples = scan().unwrap();
+    let samples = scan().unwrap().processes;
     child.kill().unwrap();
     child.wait().unwrap();
 
@@ -162,7 +162,7 @@ fn spots_a_zombie() {
 
     let mut seen_as_zombie = false;
     for _ in 0..50 {
-        if find(&scan().unwrap(), pid).is_some_and(|sample| sample.zombie) {
+        if find(&scan().unwrap().processes, pid).is_some_and(|sample| sample.zombie) {
             seen_as_zombie = true;
             break;
         }
@@ -176,7 +176,7 @@ fn spots_a_zombie() {
 // Assumes the tests don't run as root, which can read every process.
 #[test]
 fn hides_root_usage_instead_of_reporting_zero() {
-    let samples = scan().unwrap();
+    let samples = scan().unwrap().processes;
 
     let launchd = find(&samples, 1).expect("launchd is always PID 1");
     assert_eq!(launchd.name, "launchd");

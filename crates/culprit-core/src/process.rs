@@ -58,6 +58,8 @@ pub struct Scan {
     /// Read just before the processes.
     pub time: Timestamp,
     pub processes: Vec<ProcessSample>,
+    /// Processes that were there when the scan started, but exited before we could read them.
+    pub exited_during: Vec<ProcessId>,
 }
 
 /// How many processes macOS allows at once. Zombies count towards both limits.

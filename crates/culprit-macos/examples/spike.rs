@@ -7,7 +7,9 @@ const MB: u64 = 1024 * 1024;
 
 fn main() {
     let scan_started = Instant::now();
-    let samples = scan().expect("macOS should always list processes");
+    let samples = scan()
+        .expect("macOS should always list processes")
+        .processes;
     let scan_time = scan_started.elapsed();
     println!("{} processes", samples.len());
 
