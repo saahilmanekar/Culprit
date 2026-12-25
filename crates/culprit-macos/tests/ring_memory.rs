@@ -1,5 +1,8 @@
 //! Checks the ring's idea of its own size against what macOS really set aside. The scans are
 //! made up, but the memory is real.
+//!
+//! What the ring keeps is exact. The extra memory for a moment is only an upper estimate: here,
+//! growing a list always copies it, while macOS can often make it bigger without a copy.
 
 use culprit_core::clock::Timestamp;
 use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};

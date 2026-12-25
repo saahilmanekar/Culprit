@@ -112,7 +112,7 @@ impl ChildCpu {
         self.hand_over_exited(scan);
         let unsettled = self.parents_of_unread(scan);
 
-        let tree = ProcessTree::new(scan.processes.clone());
+        let tree = ProcessTree::new(&scan.processes);
         let mut found = HashMap::new();
         for process in &scan.processes {
             let parent = tree.parent_of(process).map(|parent| parent.id);

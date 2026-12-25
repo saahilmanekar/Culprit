@@ -32,22 +32,23 @@ pub struct SessionTotals {
 }
 
 /// The processes from one scan, linked by who started whom.
-pub struct ProcessTree {
-    by_pid: HashMap<i32, ProcessSample>,
+///
+/// It only borrows them, because copying every name and path would briefly take a lot of memory.
+pub struct ProcessTree<'a> {
+    by_pid: HashMap<i32, &'a ProcessSample>,
 }
 
-impl ProcessTree {
-    pub fn new(samples: Vec<ProcessSample>) -> Self {
-        let mut by_pid = HashMap::new();
-        for sample in samples {
-            by_pid.insert(sample.id.pid, sample);
+impl<'a> ProcessTree<'a> {
+    pub fn new(samples: impl IntoIterator<Item = &'a ProcessSample>) -> Self {
+        let samples = samples.into_iter();
+        Self {
+            by_pid: samples.map(|sample| (sample.id.pid, sample)).collect(),
         }
-        Self { by_pid }
     }
 
     /// Finds the process that started `child`, if it's in the scan.
-    pub fn parent_of(&self, child: &ProcessSample) -> Option<&ProcessSample> {
-        let parent = self.by_pid.get(&child.parent_pid)?;
+    pub fn parent_of(&self, child: &ProcessSample) -> Option<&'a ProcessSample> {
+        let parent = *self.by_pid.get(&child.parent_pid)?;
 
         // A real parent always starts before its child. If this one didn't, the PID was
         // reused mid-scan, or it's kernel_task, which macOS lists as its own parent.
@@ -59,7 +60,7 @@ impl ProcessTree {
     }
 
     /// Everyone above `process`, starting with its parent and ending at the top.
-    pub fn ancestors_of(&self, process: &ProcessSample) -> Vec<&ProcessSample> {
+    pub fn ancestors_of(&self, process: &ProcessSample) -> Vec<&'a ProcessSample> {
         let mut ancestors = Vec::new();
         let mut current = process;
         while let Some(parent) = self.parent_of(current) {
@@ -151,12 +152,7 @@ mod tests {
         let zsh = process("zsh", 50, 1, 200);
         let claude = process("claude", 60, 50, 300);
         let node = process("node", 70, 60, 400);
-        let tree = ProcessTree::new(vec![
-            launchd.clone(),
-            node.clone(),
-            claude.clone(),
-            zsh.clone(),
-        ]);
+        let tree = ProcessTree::new([&launchd, &node, &claude, &zsh]);
 
         assert_eq!(tree.parent_of(&node), Some(&claude));
         assert_eq!(tree.parent_of(&claude), Some(&zsh));
@@ -167,7 +163,7 @@ mod tests {
     fn rejects_a_parent_that_started_after_its_child() {
         let node = process("node", 70, 60, 400);
         let reused_pid = process("Safari", 60, 1, 500);
-        let tree = ProcessTree::new(vec![node.clone(), reused_pid]);
+        let tree = ProcessTree::new([&node, &reused_pid]);
 
         assert_eq!(tree.parent_of(&node), None);
     }
@@ -175,7 +171,7 @@ mod tests {
     #[test]
     fn kernel_task_has_no_parent() {
         let kernel_task = process("kernel_task", 0, 0, 100);
-        let tree = ProcessTree::new(vec![kernel_task.clone()]);
+        let tree = ProcessTree::new([&kernel_task]);
 
         assert_eq!(tree.parent_of(&kernel_task), None);
     }
@@ -188,14 +184,7 @@ mod tests {
         let claude = process("claude", 60, 50, 300);
         let node = process("node", 70, 60, 400);
         let unrelated = process("Safari", 80, 1, 150);
-        let tree = ProcessTree::new(vec![
-            kernel_task.clone(),
-            launchd.clone(),
-            zsh.clone(),
-            claude.clone(),
-            node.clone(),
-            unrelated,
-        ]);
+        let tree = ProcessTree::new([&kernel_task, &launchd, &zsh, &claude, &node, &unrelated]);
 
         assert_eq!(
             tree.ancestors_of(&node),
@@ -209,7 +198,7 @@ mod tests {
         let claude = process("claude", 60, 50, 300);
         let node = process("node", 70, 60, 400);
         let reused_pid = process("Safari", 50, 1, 500);
-        let tree = ProcessTree::new(vec![launchd, claude.clone(), node.clone(), reused_pid]);
+        let tree = ProcessTree::new([&launchd, &claude, &node, &reused_pid]);
 
         assert_eq!(tree.ancestors_of(&node), [&claude]);
     }
@@ -221,13 +210,7 @@ mod tests {
         let claude = agent(60, 40, 300);
         let zsh = process("zsh", 65, 60, 400);
         let node = process("node", 70, 65, 500);
-        let tree = ProcessTree::new(vec![
-            launchd,
-            terminal.clone(),
-            claude.clone(),
-            zsh,
-            node.clone(),
-        ]);
+        let tree = ProcessTree::new([&launchd, &terminal, &claude, &zsh, &node]);
 
         assert_eq!(tree.session_root_of(&node), Some(claude.id));
         assert_eq!(tree.session_root_of(&claude), Some(claude.id));
@@ -240,7 +223,7 @@ mod tests {
         let top = agent(60, 1, 200);
         let nested = agent(70, 60, 300);
         let node = process("node", 80, 70, 400);
-        let tree = ProcessTree::new(vec![launchd, top.clone(), nested.clone(), node.clone()]);
+        let tree = ProcessTree::new([&launchd, &top, &nested, &node]);
 
         assert_eq!(tree.session_root_of(&node), Some(top.id));
         assert_eq!(tree.session_root_of(&nested), Some(top.id));
@@ -252,7 +235,7 @@ mod tests {
         let zsh = using(5, 1, process("zsh", 65, 60, 300));
         let node = using(900, 30, process("node", 70, 65, 400));
         let chrome = using(3_000, 500, process("Google Chrome", 80, 1, 150));
-        let tree = ProcessTree::new(vec![claude.clone(), zsh, node, chrome]);
+        let tree = ProcessTree::new([&claude, &zsh, &node, &chrome]);
 
         let expected = SessionTotals {
             processes: 3,
@@ -278,7 +261,7 @@ mod tests {
         let first_node = using(900, 30, process("node", 61, 60, 300));
         let second = using(500, 20, agent(70, 1, 250));
         let second_node = using(100, 5, process("node", 71, 70, 350));
-        let tree = ProcessTree::new(vec![first.clone(), first_node, second.clone(), second_node]);
+        let tree = ProcessTree::new([&first, &first_node, &second, &second_node]);
 
         let totals = tree.session_totals();
         assert_eq!(totals.len(), 2);
@@ -293,7 +276,7 @@ mod tests {
             zombie: true,
             ..process("node", 70, 60, 300)
         };
-        let tree = ProcessTree::new(vec![claude.clone(), zombie]);
+        let tree = ProcessTree::new([&claude, &zombie]);
 
         let totals = &tree.session_totals()[&claude.id];
         assert_eq!(totals.processes, 2);
@@ -308,7 +291,7 @@ mod tests {
         let node = using(900, 30, process("node", 70, 65, 400));
         let git = using(20, 2, process("git", 75, 65, 500));
         let unreadable = process("sudo", 80, 65, 600);
-        let tree = ProcessTree::new(vec![claude.clone(), zsh, node, git, unreadable]);
+        let tree = ProcessTree::new([&claude, &zsh, &node, &git, &unreadable]);
 
         let expected = SessionTotals {
             processes: 5,
@@ -329,7 +312,7 @@ mod tests {
     fn unreadable_session_is_unknown_not_zero() {
         let claude = agent(60, 1, 200);
         let node = process("node", 70, 60, 300);
-        let tree = ProcessTree::new(vec![claude.clone(), node]);
+        let tree = ProcessTree::new([&claude, &node]);
 
         let totals = &tree.session_totals()[&claude.id];
         assert_eq!(totals.processes, 2);
@@ -354,7 +337,7 @@ mod tests {
             footprint: None,
             ..using(0, 30, process("zsh", 80, 60, 400))
         };
-        let tree = ProcessTree::new(vec![claude.clone(), no_cpu, also_no_cpu, no_memory]);
+        let tree = ProcessTree::new([&claude, &no_cpu, &also_no_cpu, &no_memory]);
 
         let totals = &tree.session_totals()[&claude.id];
         assert_eq!(totals.footprint.amount, Some(1_350));
@@ -373,7 +356,7 @@ mod tests {
             cpu_ns: reading(0),
             ..agent(70, 1, 300)
         };
-        let tree = ProcessTree::new(vec![zero_memory.clone(), zero_cpu.clone()]);
+        let tree = ProcessTree::new([&zero_memory, &zero_cpu]);
 
         let zero = Total {
             amount: Some(0),
@@ -396,7 +379,7 @@ mod tests {
             children_cpu_ns: reading(5_000),
             ..using(400, 10, agent(60, 1, 200))
         };
-        let tree = ProcessTree::new(vec![claude.clone()]);
+        let tree = ProcessTree::new([&claude]);
 
         assert_eq!(tree.session_totals()[&claude.id].cpu_ns.amount, Some(10));
     }

@@ -567,6 +567,22 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_stays_different_from_zero() {
+        let mut ring = Ring::new(round_up);
+        let mut unavailable = process(1);
+        unavailable.started_awake_ns = None;
+        (unavailable.footprint, unavailable.cpu_ns) = (None, None);
+        let mut zero = process(2);
+        (zero.footprint, zero.cpu_ns) = (reading(0), reading(0));
+        zero.children_cpu_ns = reading(0);
+
+        let mut scan = scan(100, []);
+        scan.processes = vec![unavailable, zero];
+        ring.add_scan(&scan).unwrap();
+        assert_eq!(stored(&ring), [scan]);
+    }
+
+    #[test]
     fn scans_leave_after_ten_awake_minutes() {
         let mut ring = Ring::new(round_up);
         for seconds in [100, 102] {

@@ -1,6 +1,5 @@
 use crate::child_cpu::{ChildCpu, FoundCpu};
 use crate::clock::Timestamp;
-use crate::cpu::started_after;
 use crate::process::{ProcessId, Scan};
 use crate::ring::{Missed, RecordError};
 use crate::usage::{Usage, measure};
@@ -13,7 +12,8 @@ pub enum ReplayKind {
     /// as the accounting code is the same. That includes any mistakes live made.
     Exact,
     /// It only has the scans. CPU of exited children is set aside for every process that was
-    /// already running, because some of it may have been counted before.
+    /// already running, even if the first scan missed it, because some of it may have been
+    /// counted before.
     Cold,
 }
 
@@ -79,7 +79,11 @@ impl<I: Iterator<Item = Result<(Scan, Missed), RecordError>>> Replay<I> {
         let mut usage = measure(&before, missed, &scan, &mut self.children);
         if let Some((time, running)) = &self.first {
             for process in &scan.processes {
-                let is_new = started_after(process, time) && !running.contains(&process.id);
+                // Live allows for processes that are listed a little late. Here that could credit
+                // one that was already running, so it has to have started after the first scan.
+                let started = process.started_awake_ns;
+                let is_new = started.is_some_and(|started| started > time.awake_ns)
+                    && !running.contains(&process.id);
                 if let Some(Some(found)) = usage.found_cpu.get_mut(&process.id)
                     && let FoundCpu::Credited { ns, .. } = *found
                     && !is_new
@@ -158,15 +162,28 @@ mod tests {
 
     #[test]
     fn cold_replay_never_guesses_that_a_process_is_new() {
-        // Started so close to the first scan that only being in it shows it's older.
-        let just_before = |children| process(1, Some(100 * SECOND - 5_000_000), children);
-        // The first scan missed this one, and we don't know when it started.
-        let unknown = |children| process(2, None, children);
-        let new = |children| process(3, Some(101 * SECOND), children);
+        const MS: u64 = 1_000_000;
+        // It started while the first scan was being taken, so only being in it shows we have
+        // a starting point for it.
+        let during = |children| process(1, Some(100 * SECOND + MS), children);
+        // The first scan missed all of these.
+        let just_before = |children| process(2, Some(100 * SECOND - MS), children);
+        let same_moment = |children| process(3, Some(100 * SECOND), children);
+        let unknown = |children| process(4, None, children);
+        let just_after = |children| process(5, Some(100 * SECOND + MS), children);
+        let all = |children| {
+            vec![
+                during(children),
+                just_before(children),
+                same_moment(children),
+                unknown(children),
+                just_after(children),
+            ]
+        };
         let scans = [
-            scan(100, vec![just_before(0)]),
-            scan(102, vec![just_before(1), unknown(1), new(1)]),
-            scan(104, vec![just_before(3), unknown(3), new(3)]),
+            scan(100, vec![during(0)]),
+            scan(102, all(1)),
+            scan(104, all(3)),
         ];
 
         let replay = Replay::cold(scans.into_iter().map(|scan| Ok((scan, Missed::default()))));
@@ -182,14 +199,16 @@ mod tests {
                 ns: seconds * SECOND,
             })
         };
-        let credited = |seconds: u64, since: u64| {
+        let credited = |seconds: u64, since_awake_ns: u64| {
             Some(FoundCpu::Credited {
                 ns: seconds * SECOND,
-                since_awake_ns: since * SECOND,
+                since_awake_ns,
             })
         };
-        assert_eq!(found[0], [aside(1), None, credited(1, 101)]);
-        assert_eq!(found[1], [aside(2), aside(2), credited(2, 102)]);
+        let new = credited(1, 100 * SECOND + MS);
+        assert_eq!(found[0], [aside(1), aside(1), aside(1), None, new]);
+        let new = credited(2, 102 * SECOND);
+        assert_eq!(found[1], [aside(2), aside(2), aside(2), aside(2), new]);
     }
 
     #[test]
