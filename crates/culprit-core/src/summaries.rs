@@ -8,6 +8,7 @@ use crate::process::{ProcessId, ProcessSample, Scan, Source};
 use crate::ring::Missed;
 use crate::system::{CoreTicks, Pressure, SystemSample};
 use crate::usage::{Interval, Usage};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -21,6 +22,12 @@ const SMALL_CORES: f64 = 0.05;
 /// For its own CPU, and again for what its exited children used. Over a long step, even a big
 /// burst averages out to few cores.
 const SMALL_CPU_NS: u64 = 500_000_000;
+
+/// How many sessions can have their own row in one window. The same goes for apps, and for single
+/// processes, so many of one kind can't push out another.
+const MOST_ROWS: usize = 150;
+/// With more than that, only the biggest keep their row: this many by each measure.
+const BIGGEST_KEPT: usize = 50;
 
 /// Adds up what each workload used over windows of about 10 s.
 ///
@@ -65,8 +72,8 @@ pub struct Summary {
     /// What came right after `end`, if that's why the window ended. No scan or sample that ended
     /// that interval is in any window. If the Mac was awake for it, the core count changed.
     pub interrupted_by: Option<Interval>,
-    /// Only workloads that were in at least one of the scans, and aren't in `other` or
-    /// `unmeasured`.
+    /// Only workloads that were in at least one of the scans, and aren't in `other`,
+    /// `unmeasured` or `rest`.
     pub workloads: HashMap<Group, Workload>,
     /// Single processes that looked small for as long as we saw them, all together. That's not
     /// a promise that they were: see `Workload::unconfirmed_exits`. Together they can be big.
@@ -74,7 +81,24 @@ pub struct Summary {
     /// Single processes we couldn't read anything about, all together. Only the counts say
     /// something. They could have used any amount.
     pub unmeasured: Option<Workload>,
+    /// Only if there were too many workloads to give each its own row.
+    pub rest: Option<Rest>,
     pub mac: MacUse,
+}
+
+/// Workloads that lost their own row, all together. Their usage is all here, but not who used
+/// what.
+///
+/// At least 50 others of its kind used as much of their own CPU as any one of these, so each had
+/// at most about 2% of what we measured in the window. That says nothing about its memory, its
+/// children or what we couldn't measure, and together they can be most of the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rest {
+    /// How many workloads of each kind are in here.
+    pub sessions: u32,
+    pub apps: u32,
+    pub singles: u32,
+    pub totals: Workload,
 }
 
 /// What one workload used, going by the processes that the scans listed.
@@ -98,7 +122,7 @@ pub struct Workload {
     pub cpu: CpuUse,
     pub memory: MemoryUse,
     pub found_cpu: FoundTotals,
-    /// Only for single processes, and only until the window ends, when some are put together.
+    /// Only until the window ends, when some workloads are put together.
     steps: Vec<Step>,
 }
 
@@ -308,6 +332,7 @@ impl Summary {
             workloads: HashMap::new(),
             other: None,
             unmeasured: None,
+            rest: None,
             mac: MacUse::default(),
         }
     }
@@ -322,7 +347,8 @@ impl Summary {
         self.continuous_steps == self.steps
     }
 
-    /// Replaces the rows of small and unmeasured single processes with one row each.
+    /// Replaces the rows of small and unmeasured single processes with one row each, and then
+    /// limits how many are left.
     fn put_together(&mut self) {
         let rows = &mut self.workloads;
         let single = |group: &Group| matches!(group, Group::Single(_));
@@ -330,6 +356,7 @@ impl Summary {
         self.other = Workload::together(small.map(|(_, row)| row));
         let unmeasured = rows.extract_if(|group, row| single(group) && row.is_unmeasured());
         self.unmeasured = Workload::together(unmeasured.map(|(_, row)| row));
+        self.rest = Rest::take_from(rows);
         // Usually most rows are gone now.
         rows.shrink_to_fit();
         for row in rows.values_mut() {
@@ -360,12 +387,10 @@ impl Summary {
         for (group, processes) in members {
             let workload = self.workloads.entry(group.clone()).or_default();
             let step = workload.add_processes(awake_ns, &processes, usage);
-            if matches!(group, Group::Single(_)) {
-                workload.steps.push(Step {
-                    number: self.steps,
-                    ..step
-                });
-            }
+            workload.steps.push(Step {
+                number: self.steps,
+                ..step
+            });
         }
 
         // If its PID is still listed, either it's still there or another process has it now.
@@ -383,6 +408,60 @@ impl Summary {
             }
         }
     }
+}
+
+impl Rest {
+    /// Takes out the rows that are over the limit. System only has one, which always stays.
+    fn take_from(rows: &mut HashMap<Group, Workload>) -> Option<Self> {
+        let kept_sessions = biggest(rows, |group| matches!(group, Group::Session(_)));
+        let kept_apps = biggest(rows, |group| matches!(group, Group::App(_)));
+        let kept_singles = biggest(rows, |group| matches!(group, Group::Single(_)));
+
+        let (mut sessions, mut apps, mut singles) = (0, 0, 0);
+        let left_over = rows.extract_if(|group, _| {
+            let (kept, count) = match group {
+                Group::Session(_) => (&kept_sessions, &mut sessions),
+                Group::App(_) => (&kept_apps, &mut apps),
+                Group::Single(_) => (&kept_singles, &mut singles),
+                Group::System => return false,
+            };
+            let is_over = kept.as_ref().is_some_and(|kept| !kept.contains(group));
+            *count += u32::from(is_over);
+            is_over
+        });
+        let totals = Workload::together(left_over.map(|(_, row)| row))?;
+        Some(Self {
+            sessions,
+            apps,
+            singles,
+            totals,
+        })
+    }
+}
+
+/// The workloads of one kind that keep their row, or `None` if there's room for all of them.
+fn biggest(rows: &HashMap<Group, Workload>, is_kind: fn(&Group) -> bool) -> Option<HashSet<Group>> {
+    let of_kind: Vec<_> = rows.iter().filter(|(group, _)| is_kind(group)).collect();
+    if of_kind.len() <= MOST_ROWS {
+        return None;
+    }
+    // CPU is the total, not the average, so a short burst doesn't beat more work. Set-aside CPU
+    // isn't evidence, so it doesn't count.
+    let measures: [fn(&Workload) -> u64; 3] = [
+        |row| row.cpu.ns,
+        |row| row.memory.peak.unwrap_or(0),
+        |row| row.found_cpu.credited_ns,
+    ];
+    let mut kept = HashSet::new();
+    for amount in measures {
+        let mut ranked = of_kind.clone();
+        ranked.retain(|(_, row)| amount(row) > 0);
+        // Replay has to keep the same ones, so ties can't depend on the order of the map.
+        ranked.sort_unstable_by_key(|(group, row)| (Reverse(amount(row)), *group));
+        let top = ranked.into_iter().take(BIGGEST_KEPT);
+        kept.extend(top.map(|(group, _)| group.clone()));
+    }
+    Some(kept)
 }
 
 impl Workload {
@@ -453,8 +532,7 @@ impl Workload {
             && self.found_cpu.set_aside_ns == 0
     }
 
-    /// Puts single processes together, as if they had been one workload all along. `None` if
-    /// there aren't any.
+    /// Puts workloads together, as if they had been one all along. `None` if there aren't any.
     fn together(rows: impl Iterator<Item = Self>) -> Option<Self> {
         let mut total = Self::default();
         let mut steps: BTreeMap<u32, Step> = BTreeMap::new();
@@ -908,20 +986,33 @@ mod tests {
         );
     }
 
-    /// The summary of six scans, where these were found for one of the processes.
-    fn summary_with_found(scans: Vec<Scan>, pid: i32, found: [Option<FoundCpu>; 5]) -> Summary {
+    /// The summary of six scans, where `found` gives what was found for a PID in each step.
+    fn summary_with(scans: Vec<Scan>, found: impl Fn(i32, usize) -> Option<FoundCpu>) -> Summary {
         let mut history = new_history();
         let mut summaries = Summaries::new();
         let mut summary = None;
         for (turn, scan) in scans.into_iter().enumerate() {
             let mut added = history.add_scan(scan.clone()).unwrap();
             if let Some(usage) = &mut added.usage {
-                let id = scan.processes.iter().find(|p| p.id.pid == pid).unwrap().id;
-                usage.found_cpu.insert(id, found[turn - 1]);
+                for (id, value) in &mut usage.found_cpu {
+                    *value = found(id.pid, turn - 1);
+                }
             }
             summary = summaries.add_scan(&scan, &added.groups, added.usage.as_ref());
         }
         summary.unwrap()
+    }
+
+    fn credited(ns: u64, since_awake_ns: u64) -> Option<FoundCpu> {
+        Some(FoundCpu::Credited { ns, since_awake_ns })
+    }
+
+    /// The same for a single process, where nothing was found for any others.
+    fn summary_with_found(scans: Vec<Scan>, pid: i32, found: [Option<FoundCpu>; 5]) -> Summary {
+        summary_with(scans, |other, step| match other == pid {
+            true => found[step],
+            false => credited(0, 1),
+        })
     }
 
     #[test]
@@ -1270,8 +1361,6 @@ mod tests {
 
     #[test]
     fn other_shares_its_time_and_has_peaks_that_really_happened() {
-        const MB: u64 = 1_000_000;
-        const MS: u64 = 1_000_000;
         // MB and ms of CPU in each step. One peaks as the other is low, and the second one
         // is only there for the middle steps, which aren't all the same length.
         let first = [(0, 0), (40, 40), (10, 20), (10, 20), (10, 20), (10, 20)];
@@ -1428,6 +1517,266 @@ mod tests {
         assert_eq!(kinds, ["app", "app", "session", "system"]);
         assert_eq!(summary.other.unwrap().most_processes, 1);
         assert_eq!(summary.unmeasured, None);
+    }
+
+    const MB: u64 = 1_000_000;
+    const MS: u64 = 1_000_000;
+
+    fn app(number: i32, footprint: u64) -> ProcessSample {
+        let path = format!("/Applications/{number}.app/Contents/MacOS/x");
+        process(&path, number, 0, footprint)
+    }
+
+    fn session(number: i32, footprint: u64) -> ProcessSample {
+        process("/usr/local/bin/claude", number, 0, footprint)
+    }
+
+    /// Just too big for `other`, so that it needs a row.
+    fn big_single(number: i32) -> ProcessSample {
+        process("/bin/zsh", number, 0, 50 * MB)
+    }
+
+    fn with_cpu(ns: u64, mut process: ProcessSample) -> ProcessSample {
+        process.cpu_ns = reading(ns);
+        process
+    }
+
+    /// The same processes in six scans.
+    fn unchanged(processes: &[ProcessSample]) -> Vec<Scan> {
+        let scans = (0..6).map(|turn| scan(START + 2 * turn, processes.to_vec()));
+        scans.collect()
+    }
+
+    /// The PIDs of the apps that kept their row, in order.
+    fn apps_kept(summary: &Summary) -> Vec<i32> {
+        let number = |group: &Group| match group {
+            Group::App(AppId::Folder(path)) => {
+                let name = path.strip_prefix("/Applications/")?;
+                name.strip_suffix(".app")?.parse().ok()
+            }
+            _ => None,
+        };
+        let mut kept: Vec<_> = summary.workloads.keys().filter_map(number).collect();
+        kept.sort_unstable();
+        kept
+    }
+
+    #[test]
+    fn every_kind_has_its_own_limit_and_never_pushes_out_another() {
+        type Kind = (fn(i32) -> ProcessSample, [u32; 3]);
+        let kinds: [Kind; 3] = [
+            (|number| session(number, 50 * MB), [1, 0, 0]),
+            (|number| app(number, 50 * MB), [0, 1, 0]),
+            (big_single, [0, 0, 1]),
+        ];
+        for (make, kind) in kinds {
+            // One of each other kind, and System, all but the single one doing nothing at all.
+            let mut others = vec![process("/usr/libexec/helper", 40, 0, 0)];
+            if kind[0] == 0 {
+                others.push(session(50, 0));
+            }
+            if kind[1] == 0 {
+                others.push(app(51, 0));
+            }
+            if kind[2] == 0 {
+                others.push(big_single(52));
+            }
+            // More than 300 of these wouldn't fit in memory.
+            for (count, kept) in [(150, 150), (151, 50), (300, 50)] {
+                let many = (1_000..1_000 + count).map(make);
+                let processes: Vec<_> = others.iter().cloned().chain(many).collect();
+                let summary = only_summary(unchanged(&processes));
+                assert_eq!(summary.workloads.len(), 3 + kept, "{count} of {kind:?}");
+                for other in &others {
+                    let is_other = |group: &Group| match group {
+                        Group::Session(session) => session.root == other.id,
+                        Group::Single(id) => *id == other.id,
+                        Group::App(AppId::Folder(path)) => &**path == "/Applications/51.app",
+                        Group::App(AppId::Bundle(_)) => false,
+                        Group::System => other.id.pid == 40,
+                    };
+                    assert!(summary.workloads.keys().any(is_other), "{other:?}");
+                }
+                let lost = count as u32 - kept as u32;
+                let rest = summary
+                    .rest
+                    .map(|rest| [rest.sessions, rest.apps, rest.singles]);
+                let expected = (lost > 0).then(|| kind.map(|one| one * lost));
+                assert_eq!(rest, expected, "{count} of {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_biggest_by_each_measure_keep_their_row() {
+        // 51 for each measure, and the higher the number, the bigger.
+        let scans = (0..6).map(|turn| {
+            let busy = (1_000..1_051).map(|n| with_cpu(turn * n as u64 * 10_000, app(n, 0)));
+            // They only stand out in one scan. Those from 4,000 have more over all scans.
+            let peak = if turn == 3 { 60 * MB } else { 0 };
+            let large = (2_000..2_051).map(|n| app(n, peak + n as u64));
+            let parents = (3_000..3_051).map(|n| app(n, 0));
+            let steady = (4_000..4_060).map(|n| app(n, 20 * MB));
+            let processes = busy.chain(large).chain(parents).chain(steady);
+            scan(START + 2 * turn, processes.collect())
+        });
+        let summary = summary_with(scans.collect(), |pid, step| match (pid, step) {
+            (3_000..3_051, 2) => credited(pid as u64, 1),
+            // Far more, but it's not evidence.
+            (4_000..4_060, 2) => Some(FoundCpu::SetAside { ns: SECOND }),
+            _ => credited(0, 1),
+        });
+        let expected: Vec<_> = (1_001..1_051)
+            .chain(2_001..2_051)
+            .chain(3_001..3_051)
+            .collect();
+        assert_eq!(apps_kept(&summary), expected);
+        let rest = summary.rest.unwrap();
+        assert_eq!((rest.sessions, rest.apps, rest.singles), (0, 63, 0));
+        assert_eq!(rest.totals.found_cpu.set_aside_ns, 60 * SECOND);
+    }
+
+    #[test]
+    fn a_short_burst_does_not_outrank_more_cpu_in_total() {
+        // 50 use 0.05 cores all along, or 0.5 s each. 101 use 0.2 cores for one step, or 0.4 s.
+        let scans = (0..6).map(|turn| {
+            let steady = (1_000..1_050).map(|n| with_cpu(turn * 100 * MS, app(n, 0)));
+            let brief = (2_000..2_101).filter(|n| *n as u64 % 5 + 1 == turn);
+            let brief = brief.map(|n| {
+                let started = START + 2 * turn - 1;
+                started_at(started, with_cpu(400 * MS, app(n, 0)))
+            });
+            scan(START + 2 * turn, steady.chain(brief).collect())
+        });
+        let summary = only_summary(scans.collect());
+        assert_eq!(apps_kept(&summary), Vec::from_iter(1_000..1_050));
+        let rest = summary.rest.unwrap();
+        assert_eq!((rest.apps, rest.totals.cpu.ns), (101, 101 * 400 * MS));
+    }
+
+    #[test]
+    fn zero_and_unmeasured_never_earn_a_row() {
+        let mut processes: Vec<_> = (1_000..1_150).map(|n| app(n, 0)).collect();
+        processes[7].footprint = reading(1);
+        processes.push(unreadable(app(1_150, 0)));
+        let summary = only_summary(unchanged(&processes));
+        assert_eq!(apps_kept(&summary), [1_007]);
+        assert_eq!(summary.rest.unwrap().apps, 150);
+    }
+
+    #[test]
+    fn rest_adds_up_like_one_workload() {
+        // MB and ms of CPU in each step for two apps that peak at different times. The second is
+        // only there for two steps, and the steps aren't all the same length.
+        let first = [(0, 0), (30, 40), (10, 20), (10, 20), (10, 20), (10, 20)];
+        let second = [(0, 0), (0, 0), (30, 80), (35, 20), (0, 0), (0, 0)];
+        let times = [0, 1, 3, 6, 8, 10];
+        let (mut first_ns, mut second_ns) = (0, 0);
+        let scans = (0..6).map(|turn| {
+            // The first 50 apps are bigger than the rest in every way.
+            let big = (1_000..1_050).map(|n| with_cpu(turn as u64 * 100 * MS, app(n, 40 * MB)));
+            let mut processes: Vec<_> = big.collect();
+
+            let ((mb, ms), (second_mb, second_ms)) = (first[turn], second[turn]);
+            first_ns += ms * MS;
+            second_ns += second_ms * MS;
+            let mut first = with_cpu(first_ns, app(1_050, mb * MB));
+            first.footprint.as_mut().unwrap().source = Source::Test;
+            processes.push(first);
+            if (2..4).contains(&turn) {
+                let second = with_cpu(second_ns, app(1_051, second_mb * MB));
+                processes.push(started_at(START + 2, second));
+            }
+            processes.push(unreadable(app(1_052, 0)));
+            processes.extend((1_053..1_160).map(|n| app(n, 0)));
+            processes.extend((2_000..2_151).map(|n| session(n, 0)));
+            processes.extend((3_000..3_151).map(big_single));
+            scan(START + times[turn], processes)
+        });
+        let summary = summary_with(scans.collect(), |pid, step| match (pid, step) {
+            (1_000..1_050, 0) => credited(1_000, 1),
+            (1_050, 0) => credited(5, 90),
+            (1_050, 1) => credited(7, 80),
+            (1_050, 2) => Some(FoundCpu::SetAside { ns: 11 }),
+            (1_050, 3) | (1_052, _) => None,
+            _ => credited(0, 1),
+        });
+
+        // 50 apps and 50 single processes. None of the sessions did anything.
+        assert_eq!(summary.workloads.len(), 100);
+        assert_eq!((&summary.other, &summary.unmeasured), (&None, &None));
+        let rest = summary.rest.as_ref().unwrap();
+        assert_eq!((rest.sessions, rest.apps, rest.singles), (151, 110, 101));
+
+        let totals = &rest.totals;
+        assert_eq!(totals.most_processes, 151 + 110 + 101);
+        assert_eq!((totals.listed_scans, totals.listed_ns), (5, 10 * SECOND));
+        assert_eq!(totals.unconfirmed_exits, 1);
+        assert_eq!(
+            (totals.cpu.ns, totals.cpu.measured_ns),
+            (220 * MS, 10 * SECOND)
+        );
+        // 100 ms in 2 s, while both ran.
+        assert_eq!(totals.cpu.peak_cores, Some(0.05));
+        // The single processes have 5,050 MB in every scan.
+        assert_eq!(
+            (totals.memory.sum, totals.memory.measured_scans),
+            ((135 + 5 * 5_050) * MB, 5)
+        );
+        assert_eq!(totals.memory.peak, Some((45 + 5_050) * MB));
+        // One of them couldn't be read in any scan.
+        for readings in [&totals.cpu.readings, &totals.memory.readings] {
+            assert_eq!((readings.taken, readings.expected), (1_802, 1_807));
+        }
+        assert_eq!(totals.cpu.readings.sources, [Source::PidRusage]);
+        assert_eq!(totals.memory.readings.sources.len(), 2);
+        let expected = FoundTotals {
+            credited_ns: 12,
+            credited_since_awake_ns: Some(80),
+            set_aside_ns: 11,
+            unknown: 6,
+        };
+        assert_eq!(totals.found_cpu, expected);
+
+        // Together with the rows that stayed, it's still everything.
+        let rows = summary.workloads.values().chain([totals]);
+        let cpu: u64 = rows.clone().map(|row| row.cpu.ns).sum();
+        assert_eq!(cpu, 50 * 500 * MS + 220 * MS);
+        // Nobody needs the single steps anymore.
+        assert!(rows.map(|row| row.steps.capacity()).all(|room| room == 0));
+    }
+
+    #[test]
+    fn replay_keeps_the_same_rows_when_they_tie() {
+        // Listed backwards, so the order of the scan can't settle it either.
+        let numbers = || (0..200).rev();
+        let apps = numbers().map(|n| app(1_000 + n, 20 * MB));
+        let sessions = numbers().map(|n| session(2_000 + n, 20 * MB));
+        let singles = numbers().map(|n| big_single(3_000 + n));
+        let processes: Vec<_> = apps.chain(sessions).chain(singles).collect();
+        let mut history = new_history();
+        let mut scans = unchanged(&processes).into_iter();
+        let live = scans.find_map(|scan| add(&mut history, scan)).unwrap();
+
+        let mut pids: Vec<_> = live
+            .workloads
+            .keys()
+            .filter_map(|group| match group {
+                Group::Session(session) => Some(session.root.pid),
+                Group::Single(id) => Some(id.pid),
+                Group::App(_) | Group::System => None,
+            })
+            .collect();
+        pids.sort_unstable();
+        assert_eq!(pids, Vec::from_iter((2_000..2_050).chain(3_000..3_050)));
+        assert_eq!(apps_kept(&live), Vec::from_iter(1_000..1_050));
+
+        let mut summaries = Summaries::new();
+        let first = history.ring().scans().next().unwrap().unwrap();
+        summaries.add_scan(&first.scan, &first.groups, None);
+        let mut replayed = history.ring().replay().map(Result::unwrap);
+        let again = replayed.find_map(|r| summaries.add_scan(&r.scan, &r.groups, Some(&r.usage)));
+        assert_eq!(again, Some(live));
     }
 
     const PAGE: u64 = 16_384;

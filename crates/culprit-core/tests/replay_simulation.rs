@@ -409,7 +409,8 @@ fn assert_adds_up(summary: &Summary, live: &Live, name: &str) {
     }
 
     let together = summary.other.iter().chain(&summary.unmeasured);
-    let all = summary.workloads.values().chain(together);
+    let rest = summary.rest.iter().map(|rest| &rest.totals);
+    let all = summary.workloads.values().chain(together).chain(rest);
     let total = |amount: fn(&Workload) -> u64| -> u64 { all.clone().map(amount).sum() };
     assert_eq!(total(|w| w.cpu.ns), cpu_ns, "{name}");
     assert_eq!(total(|w| w.cpu.readings.taken.into()), cpu_taken, "{name}");

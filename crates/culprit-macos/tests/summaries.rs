@@ -141,6 +141,8 @@ fn a_real_window_matches_the_raw_scans() {
         }
     }
 
+    // Normal use stays far below the row limits.
+    assert_eq!(summary.rest, None);
     let before = expected.len();
     for (group, workload) in &summary.workloads {
         assert_eq!(expected.remove(group).as_ref(), Some(&totals(workload)));

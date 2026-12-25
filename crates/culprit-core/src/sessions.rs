@@ -5,7 +5,7 @@ use crate::process::{ProcessId, Scan};
 use std::collections::{HashMap, HashSet};
 
 /// A coding-agent session, named after the agent that started it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Session {
     pub root: ProcessId,
     /// What the root was running when the session started. Every member carries it, so it's

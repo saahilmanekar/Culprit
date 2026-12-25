@@ -263,6 +263,7 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
     let start = ALLOCATED.get();
     let mut summaries = Summaries::new();
     let (mut most_kept, mut most_extra, mut most_rows, mut windows) = (0, 0, 0, 0);
+    let mut most_returned = 0;
     let mut after_first = 0;
     for turn in 0..151 {
         let first = turn * new;
@@ -305,8 +306,22 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
         drop((scan, groups, usage));
         if let Some(summary) = summary {
             assert_eq!((summary.other.is_some(), summary.mac.samples), (small, 5));
-            most_rows = most_rows.max(summary.workloads.len());
+            let rows = summary.workloads.len();
+            // Without a limit, there would be one for each of these.
+            let seen = count + 4 * new;
+            let lost = summary.rest.as_ref().map_or(0, |rest| {
+                assert_eq!(rest.sessions, 0);
+                rest.apps + rest.singles
+            });
+            let small = if small { seen / 2 } else { 0 };
+            assert_eq!(rows as u64 + u64::from(lost) + small, seen, "{name}");
+            assert!(rows <= 300, "{name}: {rows} rows");
+            most_rows = most_rows.max(rows);
             windows += 1;
+
+            let before = ALLOCATED.get();
+            drop(summary);
+            most_returned = most_returned.max(before - ALLOCATED.get());
         }
 
         // With everything else gone, only the summaries still hold on to app names.
@@ -327,13 +342,19 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
         most_kept <= after_first + after_first / 50,
         "{name}: it keeps growing"
     );
+    // The rows, and 1 KB of text for each of up to 150 apps.
+    assert!(
+        most_returned < 500_000,
+        "{name}: {most_returned} bytes returned"
+    );
     drop(summaries);
     assert_eq!(ALLOCATED.get(), start, "{name}: something leaked");
     println!(
-        "{name}: summaries kept at most {:.2} MB, needed up to {:.2} MB more for a moment, and \
-         had up to {most_rows} workloads",
+        "{name}: summaries kept at most {:.2} MB, needed up to {:.2} MB more for a moment, \
+         and returned up to {most_rows} rows in {:.2} MB",
         most_kept as f64 / 1e6,
-        most_extra as f64 / 1e6
+        most_extra as f64 / 1e6,
+        most_returned as f64 / 1e6
     );
 }
 

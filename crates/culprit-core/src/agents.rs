@@ -7,7 +7,7 @@ const AGENTS: &str = include_str!("agents.txt");
 ///
 /// Holds its place in the list, which can change between versions of Culprit. Anything saved
 /// to disk has to use the name instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Agent(u8);
 
 impl Agent {

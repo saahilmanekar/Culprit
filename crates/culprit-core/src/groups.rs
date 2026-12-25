@@ -30,7 +30,9 @@ const KERNEL_PID: i32 = 0;
 ///
 /// This is only for summaries. Each process keeps its own measurements, so a single system
 /// process can still be named.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// The order means nothing. It's there so that ties are always settled the same way.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Group {
     Session(Session),
     App(AppId),
@@ -38,7 +40,7 @@ pub enum Group {
     Single(ProcessId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AppId {
     /// Such as `com.apple.Notes`. Two copies of an app share it.
     Bundle(Arc<str>),
