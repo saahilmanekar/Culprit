@@ -4,6 +4,7 @@ use crate::groups::{Groups, ProcessGroups};
 use crate::process::Scan;
 use crate::ring::{Ring, RingError};
 use crate::sessions::Sessions;
+use crate::summaries::{Summaries, Summary};
 use crate::system::SystemSample;
 use crate::usage::{Usage, measure};
 
@@ -17,6 +18,7 @@ pub struct History {
     children: ChildCpu,
     sessions: Sessions,
     groups: Groups,
+    summaries: Summaries,
     /// Reads the bundle ID of the app in a folder.
     bundle_id: fn(&str) -> Option<String>,
     last_scan: Option<Scan>,
@@ -28,6 +30,8 @@ pub struct Added {
     pub groups: ProcessGroups,
     /// `None` for the first scan, which has nothing to compare with.
     pub usage: Option<Usage>,
+    /// The window that ended with this scan, or just before it, if one did.
+    pub summary: Option<Summary>,
 }
 
 impl History {
@@ -52,6 +56,7 @@ impl History {
             children: ChildCpu::new(),
             sessions: Sessions::new(),
             groups: Groups::new(),
+            summaries: Summaries::new(),
             bundle_id,
             last_scan: None,
         }
@@ -74,8 +79,13 @@ impl History {
                 None
             }
         };
+        let summary = self.summaries.add_scan(&scan, &groups, usage.as_ref());
         self.last_scan = Some(scan);
-        Ok(Added { groups, usage })
+        Ok(Added {
+            groups,
+            usage,
+            summary,
+        })
     }
 
     /// See `Ring::add_failed`.
@@ -88,8 +98,11 @@ impl History {
         self.ring.add_skipped(time);
     }
 
+    /// Samples and scans have to be added in the order they were taken.
     pub fn add_system_sample(&mut self, sample: SystemSample) -> Result<(), RingError> {
-        self.ring.add_system_sample(sample)
+        self.ring.add_system_sample(sample.clone())?;
+        self.summaries.add_system_sample(sample);
+        Ok(())
     }
 
     /// What we remember about sessions after the last scan that was accepted.
@@ -100,6 +113,11 @@ impl History {
     /// The same for groups.
     pub fn groups(&self) -> &Groups {
         &self.groups
+    }
+
+    /// The window that's still open.
+    pub fn summaries(&self) -> &Summaries {
+        &self.summaries
     }
 
     /// For reading only, so nothing can be stored without the accounting seeing it.

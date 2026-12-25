@@ -3,12 +3,15 @@
 mod common;
 
 use common::Helper;
+use culprit_core::groups::Group;
 use culprit_core::history::History;
 use culprit_core::process::{ProcessId, ProcessSample};
-use culprit_core::summaries::Summaries;
+use culprit_core::summaries::{MacUse, Workload};
+use culprit_core::system::{CoreTicks, SystemSample};
 use culprit_macos::allocation::allocated_size;
 use culprit_macos::apps::bundle_id;
 use culprit_macos::process::scan;
+use culprit_macos::system;
 use std::collections::HashMap;
 use std::process::Command;
 use std::thread;
@@ -34,19 +37,70 @@ struct Totals {
     peak_footprint: Option<u64>,
 }
 
+fn totals(workload: &Workload) -> Totals {
+    let (cpu, memory) = (&workload.cpu, &workload.memory);
+    assert_eq!(cpu.readings.expected, memory.readings.expected);
+    Totals {
+        cpu_ns: cpu.ns,
+        cpu_readings: cpu.readings.taken,
+        footprints: memory.sum,
+        footprint_readings: memory.readings.taken,
+        processes: cpu.readings.expected,
+        peak_footprint: memory.peak,
+    }
+}
+
+/// Compares the whole Mac's row with what changed from the first sample to the last.
+fn check_mac(mac: &MacUse, samples: &[SystemSample]) {
+    let (first, last) = (&samples[0], samples.last().unwrap());
+    let took = last.time.awake_ns - first.time.awake_ns;
+    assert_eq!(mac.samples as usize, samples.len() - 1);
+    assert_eq!(mac.start_awake_ns, Some(first.time.awake_ns));
+    assert_eq!(mac.end_awake_ns, Some(last.time.awake_ns));
+    assert_eq!((mac.cpu_measured_ns, mac.memory_measured_ns), (took, took));
+
+    // Ticks are 10 ms, and the clocks aren't read at exactly the same moment.
+    let busy = |sample: &SystemSample| -> f64 {
+        let busy = |core: &CoreTicks| f64::from(core.user + core.system + core.nice);
+        sample.cores.as_ref().unwrap().iter().map(busy).sum()
+    };
+    let expected = (busy(last) - busy(first)) / 100.0;
+    let counted = mac.cpu_ns as f64 / 1e9;
+    println!("the Mac was busy for {counted:.2} core-seconds, or {expected:.2} by its counters");
+    assert!((counted - expected).abs() < 0.1 + expected * 0.03);
+
+    let (old, new) = (first.memory.unwrap(), last.memory.unwrap());
+    let page_size = old.page_size;
+    let moved = |old: u64, new: u64| (new - old) * page_size;
+    let (old, new) = (old.counters, new.counters);
+    assert_eq!(mac.swapped_in, moved(old.swap_ins, new.swap_ins));
+    assert_eq!(mac.swapped_out, moved(old.swap_outs, new.swap_outs));
+    assert_eq!(mac.compressed, moved(old.compressions, new.compressions));
+    assert_eq!(
+        mac.decompressed,
+        moved(old.decompressions, new.decompressions)
+    );
+    assert_eq!(mac.swap_used, last.swap_used);
+    assert_eq!(
+        mac.worst_pressure,
+        samples[1..].iter().filter_map(|s| s.pressure).max()
+    );
+}
+
 #[test]
 fn a_real_window_matches_the_raw_scans() {
     let helper = Helper::start(Command::new("sh").args(["-c", BURSTS]));
     let helper_pid = helper.child.id() as i32;
     let mut history = History::new(allocated_size, bundle_id);
-    let mut summaries = Summaries::new();
-    let mut scans = Vec::new();
+    let (mut scans, mut samples) = (Vec::new(), Vec::new());
     let summary = loop {
+        let sample = system::read().unwrap();
+        history.add_system_sample(sample.clone()).unwrap();
+        samples.push(sample);
         let scan = scan().unwrap();
         let added = history.add_scan(scan.clone()).unwrap();
-        let summary = summaries.add(&scan, &added.groups, added.usage.as_ref());
         scans.push((scan, added.groups));
-        if let Some(summary) = summary {
+        if let Some(summary) = added.summary {
             break summary;
         }
         thread::sleep(Duration::from_millis(500));
@@ -87,26 +141,41 @@ fn a_real_window_matches_the_raw_scans() {
         }
     }
 
-    let found: HashMap<_, _> = summary
-        .workloads
-        .iter()
-        .map(|(group, workload)| {
-            assert_eq!(
-                workload.cpu.readings.expected,
-                workload.memory.readings.expected
-            );
-            let totals = Totals {
-                cpu_ns: workload.cpu.ns,
-                cpu_readings: workload.cpu.readings.taken,
-                footprints: workload.memory.sum,
-                footprint_readings: workload.memory.readings.taken,
-                processes: workload.cpu.readings.expected,
-                peak_footprint: workload.memory.peak,
-            };
-            (group, totals)
-        })
-        .collect();
-    assert_eq!(found, expected);
+    let before = expected.len();
+    for (group, workload) in &summary.workloads {
+        assert_eq!(expected.remove(group).as_ref(), Some(&totals(workload)));
+    }
+    // Everything that didn't get a row of its own has to be in one of these two.
+    let (mut small, mut unmeasured) = (Totals::default(), Totals::default());
+    for (group, totals) in expected {
+        assert!(matches!(group, Group::Single(_)), "{group:?} is missing");
+        let into = if totals.cpu_readings + totals.footprint_readings == 0 {
+            &mut unmeasured
+        } else {
+            &mut small
+        };
+        into.cpu_ns += totals.cpu_ns;
+        into.cpu_readings += totals.cpu_readings;
+        into.footprints += totals.footprints;
+        into.footprint_readings += totals.footprint_readings;
+        into.processes += totals.processes;
+    }
+    for (row, expected) in [(&summary.other, small), (&summary.unmeasured, unmeasured)] {
+        let row = row.as_ref().map(totals).unwrap_or_default();
+        // Their peak has its own tests.
+        assert_eq!(
+            Totals {
+                peak_footprint: None,
+                ..row
+            },
+            expected
+        );
+    }
+    let after = summary.workloads.len()
+        + usize::from(summary.other.is_some())
+        + usize::from(summary.unmeasured.is_some());
+    println!("{before} rows before putting processes together, {after} after");
+    check_mac(&summary.mac, &samples);
     assert_eq!(summary.steps as usize, scans.len() - 1);
     assert!((9_000_000_000..11_000_000_000).contains(&summary.covered_ns()));
 

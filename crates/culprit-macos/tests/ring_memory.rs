@@ -257,7 +257,9 @@ fn session_and_group_memory_is_counted_right() {
 }
 
 /// Runs summaries for a while, where `new` processes replace old ones in every scan.
-fn summarize(name: &str, count: u64, new: u64, folder: &str) {
+/// `small` decides whether the ones standing alone get put together at the end.
+fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
+    let cores = if small { 0.01 } else { 0.1 };
     let start = ALLOCATED.get();
     let mut summaries = Summaries::new();
     let (mut most_kept, mut most_extra, mut most_rows, mut windows) = (0, 0, 0, 0);
@@ -289,7 +291,7 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str) {
                 },
                 missed: Missed::default(),
             },
-            average_cores: groups.keys().map(|id| (*id, Some(0.1))).collect(),
+            average_cores: groups.keys().map(|id| (*id, Some(cores))).collect(),
             found_cpu: groups
                 .keys()
                 .map(|id| (*id, Some(FoundCpu::SetAside { ns: 1 })))
@@ -297,10 +299,12 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str) {
         });
         let before = ALLOCATED.get();
         PEAK.set(before);
-        let summary = summaries.add(&scan, &groups, usage.as_ref());
+        summaries.add_system_sample(system_sample(100 + turn * 2));
+        let summary = summaries.add_scan(&scan, &groups, usage.as_ref());
         most_extra = most_extra.max(PEAK.get() - before);
         drop((scan, groups, usage));
         if let Some(summary) = summary {
+            assert_eq!((summary.other.is_some(), summary.mac.samples), (small, 5));
             most_rows = most_rows.max(summary.workloads.len());
             windows += 1;
         }
@@ -335,9 +339,17 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str) {
 
 #[test]
 fn summary_memory_is_counted_right_and_stays_bounded() {
-    summarize("600 processes", 600, 0, "/Applications");
-    summarize("600, 100 new a second", 600, 200, "/Applications");
-    summarize("4,000, all replaced", 4_000, 4_000, "/Applications");
+    summarize("600 processes", 600, 0, "/Applications", true);
+    summarize("600, 100 new a second", 600, 200, "/Applications", true);
+    summarize("4,000, all replaced", 4_000, 4_000, "/Applications", false);
+    let name = "4,000, all replaced, half of them small";
+    summarize(name, 4_000, 4_000, "/Applications", true);
     let long = "/x".repeat(512);
-    summarize("4,000, all replaced, long folders", 4_000, 4_000, &long);
+    summarize(
+        "4,000, all replaced, long folders",
+        4_000,
+        4_000,
+        &long,
+        false,
+    );
 }

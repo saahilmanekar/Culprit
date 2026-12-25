@@ -73,8 +73,8 @@ pub struct MemoryCounters {
     pub decompressions: u64,
 }
 
-/// How short of memory macOS says it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How short of memory macOS says it is, from best to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pressure {
     Normal,
     Warning,

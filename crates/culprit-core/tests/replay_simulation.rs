@@ -5,7 +5,7 @@ mod common;
 
 use common::{MS, Trouble, World};
 use culprit_core::child_cpu::FoundCpu;
-use culprit_core::clock::Gap;
+use culprit_core::clock::{Gap, Timestamp};
 use culprit_core::groups::{Group, Groups};
 use culprit_core::history::{Added, History};
 use culprit_core::process::Scan;
@@ -13,9 +13,10 @@ use culprit_core::replay::{Replay, ReplayKind, Replayed};
 use culprit_core::ring::{Missed, RingError};
 use culprit_core::sessions::Sessions;
 use culprit_core::summaries::{Summaries, Summary, Workload};
-use culprit_core::system::SystemSample;
+use culprit_core::system::{CoreTicks, Pressure, SystemSample};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::time::SystemTime;
 
 const SECOND: u64 = 1_000 * MS;
 
@@ -407,7 +408,8 @@ fn assert_adds_up(summary: &Summary, live: &Live, name: &str) {
         }
     }
 
-    let all = summary.workloads.values();
+    let together = summary.other.iter().chain(&summary.unmeasured);
+    let all = summary.workloads.values().chain(together);
     let total = |amount: fn(&Workload) -> u64| -> u64 { all.clone().map(amount).sum() };
     assert_eq!(total(|w| w.cpu.ns), cpu_ns, "{name}");
     assert_eq!(total(|w| w.cpu.readings.taken.into()), cpu_taken, "{name}");
@@ -432,21 +434,50 @@ fn assert_adds_up(summary: &Summary, live: &Live, name: &str) {
     assert_eq!(total(|w| w.found_cpu.unknown.into()), unknown, "{name}");
 }
 
-/// The same scans, starting where one of live's windows started, have to give the same
+/// A sample whose numbers all depend on when it was taken.
+fn busy_sample(world: &World) -> SystemSample {
+    let ticks = world.awake_ns / (10 * MS);
+    let busy = (ticks / 3 + ticks % 7) as u32;
+    SystemSample {
+        time: Timestamp {
+            awake_ns: world.awake_ns,
+            total_ns: world.awake_ns + world.asleep_ns,
+            wall: SystemTime::UNIX_EPOCH,
+            boot_id: Some("simulated".to_string()),
+        },
+        cores: Some(vec![CoreTicks {
+            user: busy,
+            system: 0,
+            idle: ticks as u32 - busy,
+            nice: 0,
+        }]),
+        memory: None,
+        swap_used: Some(ticks),
+        pressure: (!ticks.is_multiple_of(5)).then_some(Pressure::Warning),
+        load_average: None,
+    }
+}
+
+/// The same scans and samples, starting where one of live's windows started, have to give the same
 /// summaries. That says nothing about whether the readings themselves were right.
 #[test]
 fn replay_gives_the_same_summaries_as_live() {
     let (mut compared, mut interrupted, mut dropped) = (0, 0, 0);
+    let (mut together, mut unmeasured) = (0, 0);
     for (name, trouble) in kinds_of_trouble() {
         for seed in 0..4 {
             let mut world = World::new(seed, trouble);
             let mut history = History::with_limit(200_000, round_up, bundle_id);
-            let mut summaries = Summaries::new();
             let mut live: Live = Vec::new();
             let mut live_summaries = Vec::new();
             for _ in 0..80 {
-                for _ in 0..100 {
+                for step in 0..100 {
                     world.step();
+                    // About one a second, but never in time with the scans.
+                    if step % 90 == 50 {
+                        let sample = busy_sample(&world);
+                        history.add_system_sample(sample).unwrap();
+                    }
                 }
                 if world.random.chance(trouble.sleep / 4) {
                     world.asleep_ns += 600 * SECOND;
@@ -457,10 +488,12 @@ fn replay_gives_the_same_summaries_as_live() {
                     continue;
                 }
                 let added = history.add_scan(scan.clone()).unwrap();
-                let summary = summaries.add(&scan, &added.groups, added.usage.as_ref());
+                let summary = added.summary.clone();
                 live.push((scan, added));
                 if let Some(summary) = summary {
                     assert_adds_up(&summary, &live, name);
+                    together += u32::from(summary.other.is_some());
+                    unmeasured += u32::from(summary.unmeasured.is_some());
                     interrupted += u32::from(summary.interrupted_by.is_some());
                     live_summaries.push(summary);
                 }
@@ -478,17 +511,36 @@ fn replay_gives_the_same_summaries_as_live() {
                     continue;
                 };
                 let opening = &stored[start];
+                let mut samples = history.ring().system_samples().peekable();
+                let mut before = |scan: &Scan| {
+                    let time = scan.time.awake_ns;
+                    let next = || samples.next_if(|sample| sample.time.awake_ns <= time);
+                    std::iter::from_fn(next).cloned().collect::<Vec<_>>()
+                };
+                // Live compared the first sample in the window with this one.
+                let Some(last_sample) = before(&opening.scan).pop() else {
+                    continue;
+                };
                 let mut summaries = Summaries::new();
-                assert_eq!(summaries.add(&opening.scan, &opening.groups, None), None);
-                let again: Vec<_> = replayed[start..]
-                    .iter()
-                    .filter_map(|r| summaries.add(&r.scan, &r.groups, Some(&r.usage)))
-                    .collect();
+                summaries.add_system_sample(last_sample);
+                let opened = summaries.add_scan(&opening.scan, &opening.groups, None);
+                assert_eq!(opened, None);
+                let mut again = Vec::new();
+                for r in &replayed[start..] {
+                    for sample in before(&r.scan) {
+                        summaries.add_system_sample(sample);
+                    }
+                    again.extend(summaries.add_scan(&r.scan, &r.groups, Some(&r.usage)));
+                }
                 assert_eq!(again, live_summaries[index..], "{name}");
                 compared += again.len();
             }
         }
     }
-    println!("{compared} summaries compared, {interrupted} interrupted, {dropped} scans dropped");
+    println!(
+        "{compared} summaries compared, {interrupted} interrupted, {together} with small \
+         processes, {unmeasured} with unmeasured ones, {dropped} scans dropped"
+    );
+    assert!(together > 20 && unmeasured > 20);
     assert!(compared > 100 && interrupted > 5 && dropped > 100);
 }
