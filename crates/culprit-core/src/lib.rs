@@ -13,6 +13,7 @@ pub mod process;
 mod records;
 pub mod replay;
 pub mod ring;
+pub mod safe_name;
 pub mod sessions;
 pub mod store;
 pub mod summaries;

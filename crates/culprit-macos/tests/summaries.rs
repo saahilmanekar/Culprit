@@ -3,19 +3,21 @@
 mod common;
 
 use common::Helper;
-use culprit_core::groups::{Group, ProcessGroups};
+use culprit_core::groups::{AppId, Group, ProcessGroups};
 use culprit_core::history::{Added, History};
 use culprit_core::process::{ProcessId, ProcessSample, Scan};
+use culprit_core::store::{SavedKind, Store};
 use culprit_core::summaries::{Finished, MacUse, Summaries, Summary, Workload};
 use culprit_core::system::{CoreTicks, SystemSample};
 use culprit_macos::allocation::allocated_size;
 use culprit_macos::apps::bundle_id;
 use culprit_macos::process::scan;
 use culprit_macos::system;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Busy about half the time, and keeps starting short children. macOS stops it after 10 s of
 /// CPU time, in case the test can't.
@@ -182,6 +184,7 @@ fn a_real_window_matches_the_raw_scans() {
         + usize::from(summary.other.is_some())
         + usize::from(summary.unmeasured.is_some());
     println!("{before} rows before putting processes together, {after} after");
+    check_saved(&summary, &scans);
     check_mac(&summary.mac, &samples);
     assert_eq!(summary.steps as usize, scans.len() - 1);
     assert!((9_000_000_000..11_000_000_000).contains(&summary.covered_ns()));
@@ -214,6 +217,80 @@ fn a_real_window_matches_the_raw_scans() {
     );
     assert!(used > 500_000_000);
     assert!(summary.workloads[&groups[&id]].cpu.ns >= used);
+}
+
+/// Saves it, closes the database, and compares everything with what comes back.
+fn check_saved(summary: &Summary, scans: &[(Scan, ProcessGroups)]) {
+    let folder = std::env::temp_dir().join(format!("culprit-real-window-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    let path = folder.join("culprit.sqlite");
+    // SAFETY: it only returns a number.
+    let user_id = unsafe { libc::getuid() };
+    let mut store = Store::open(&path, user_id).unwrap();
+    store.save(std::slice::from_ref(summary), &[]).unwrap();
+    store.close().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let store = Store::open(&path, user_id).unwrap();
+    let [mut saved] = store
+        .windows(SystemTime::UNIX_EPOCH..SystemTime::now())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    store.close().unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+
+    let mut workloads = std::mem::take(&mut saved.workloads);
+    let count = workloads.len();
+    for (group, workload) in &summary.workloads {
+        let (kind, name, process) = match group {
+            Group::Session(session) => (
+                SavedKind::Session,
+                Some(session.agent.name()),
+                Some(session.root),
+            ),
+            Group::App(AppId::Bundle(id)) => (SavedKind::App, Some(&**id), None),
+            Group::App(AppId::Folder(path)) => {
+                (SavedKind::AppFolder, path.rsplit('/').next(), None)
+            }
+            Group::System => (SavedKind::System, None, None),
+            Group::Single(id) => {
+                let name = summary.names.get(id).map(|name| name.as_str());
+                (SavedKind::Process, name, Some(*id))
+            }
+        };
+        let who = workloads.iter().find_map(|(who, saved)| {
+            let same = who.kind == kind && who.name.as_deref() == name && who.process == process;
+            (same && saved == workload).then(|| who.clone())
+        });
+        let who = who.unwrap_or_else(|| panic!("{group:?} didn't come back"));
+        workloads.remove(&who);
+    }
+    assert!(workloads.is_empty());
+    let without_workloads = Summary {
+        workloads: HashMap::new(),
+        names: HashMap::new(),
+        ..summary.clone()
+    };
+    assert_eq!(format!("{saved:?}"), format!("{without_workloads:?}"));
+
+    // No folder of any program that ran is in the file.
+    let has = |text: &str| bytes.windows(text.len()).any(|b| b == text.as_bytes());
+    let paths = scans.iter().flat_map(|(scan, _)| &scan.processes);
+    let folders: HashSet<_> = paths
+        .filter_map(|process| process.path.as_deref()?.rsplit_once('/'))
+        .map(|(folder, _)| folder)
+        .filter(|folder| folder.len() > 1)
+        .collect();
+    assert!(folders.len() > 10);
+    for folder in &folders {
+        assert!(!has(folder), "{folder} was saved");
+    }
+    assert!(!has("/Users/"));
+    println!(
+        "{count} workloads came back the same, and none of {} folders is in the {} KB file",
+        folders.len(),
+        bytes.len() / 1000
+    );
 }
 
 /// Checks a minute against the raw scans it covers.

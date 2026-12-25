@@ -1,4 +1,10 @@
+mod summaries;
+
+pub use summaries::{SavedKind, SavedWorkload};
+
+use crate::groups::AppId;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, FileType, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -16,16 +22,20 @@ const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// Where the header has the mark, as a big-endian number.
 const MARK_AT: usize = 68;
 
-/// The database file on disk. Nothing is saved in it yet.
+/// The database file on disk, where finished summaries are kept.
 ///
 /// SQLite keeps two more files next to it. New data goes to the one ending in `-wal` first, and
 /// `-shm` helps to find it there.
 #[derive(Debug)]
 pub struct Store {
     db: Connection,
+    /// The numbers of apps without a bundle ID. Their paths aren't saved, so this is the only
+    /// thing that tells two with the same name apart.
+    app_folders: HashMap<AppId, i64>,
 }
 
-/// Why the database couldn't be opened. Files that were already there are left as they were.
+/// What went wrong with the database. If it couldn't be opened, files that were already there are
+/// left as they were.
 #[derive(Debug)]
 pub enum StoreError {
     /// A symbolic link, or a folder instead of a file, or the other way around.
@@ -41,6 +51,8 @@ pub enum StoreError {
     /// Made by another version of Culprit, with a layout we don't know.
     UnknownFormat(i32),
     Damaged(String),
+    /// Something in a summary can't be stored as it is.
+    NotSavable(&'static str),
     Sqlite(rusqlite::Error),
     Io(io::Error),
 }
@@ -88,6 +100,7 @@ impl Store {
         check(&path, user_id)?;
         Ok(Self {
             db: connect(&path)?,
+            app_folders: HashMap::new(),
         })
     }
 
@@ -128,6 +141,7 @@ fn create(path: &Path) -> Result<(), StoreError> {
     let db = connect(&new)?;
     db.pragma_update(None, "application_id", MARK)?;
     db.pragma_update(None, "user_version", FORMAT)?;
+    summaries::create_tables(&db)?;
     db.close().map_err(|(_, error)| error)?;
 
     // Unlike a rename, this fails if the name has been taken in the meantime.
@@ -266,10 +280,10 @@ mod tests {
 
     /// A folder that's deleted at the end of the test. The database is in another folder inside
     /// it, with a name that has to be escaped in a URI.
-    struct Place(PathBuf);
+    pub(super) struct Place(PathBuf);
 
     impl Place {
-        fn new(test: &str) -> Self {
+        pub(super) fn new(test: &str) -> Self {
             let name = format!("culprit-store-{test}-{}", std::process::id());
             let root = std::env::temp_dir().join(name);
             let _ = fs::remove_dir_all(&root);
@@ -281,11 +295,11 @@ mod tests {
             self.0.join("100% ours? #1")
         }
 
-        fn path(&self) -> PathBuf {
+        pub(super) fn path(&self) -> PathBuf {
             self.folder().join("culprit.sqlite")
         }
 
-        fn extra(&self, suffix: &str) -> PathBuf {
+        pub(super) fn extra(&self, suffix: &str) -> PathBuf {
             with_suffix(&self.path(), suffix)
         }
 
@@ -293,7 +307,7 @@ mod tests {
             fs::metadata(&self.0).unwrap().uid()
         }
 
-        fn open(&self) -> Result<Store, StoreError> {
+        pub(super) fn open(&self) -> Result<Store, StoreError> {
             Store::open(&self.path(), self.user_id())
         }
 
@@ -305,7 +319,7 @@ mod tests {
         }
 
         /// Every file in the folder, with its permissions and contents.
-        fn files(&self) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+        pub(super) fn files(&self) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
             let files = fs::read_dir(self.folder()).unwrap().map(|file| {
                 let path = file.unwrap().path();
                 let mode = fs::symlink_metadata(&path).unwrap().mode() & 0o777;
