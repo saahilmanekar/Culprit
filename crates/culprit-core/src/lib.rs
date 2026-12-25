@@ -7,4 +7,5 @@ pub mod cpu;
 pub mod lineage;
 pub mod memory;
 pub mod process;
+pub mod records;
 pub mod system;
