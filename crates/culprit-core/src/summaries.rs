@@ -15,6 +15,8 @@ use std::num::NonZeroU32;
 /// Windows are meant to be 10 s, but scans can be slightly early or late. Waiting for the full
 /// 10 s would often add a whole extra scan.
 const SHORTEST_FULL_WINDOW_NS: u64 = 9_000_000_000;
+/// The same for a minute, which can only end when a window does.
+const SHORTEST_FULL_MINUTE_NS: u64 = 55_000_000_000;
 
 // A process has to stay under all of these to be summarized under `Summary::other`.
 const SMALL_FOOTPRINT: u64 = 50_000_000;
@@ -29,13 +31,15 @@ const MOST_ROWS: usize = 150;
 /// With more than that, only the biggest keep their row: this many by each measure.
 const BIGGEST_KEPT: usize = 50;
 
-/// Adds up what each workload used over windows of about 10 s.
+/// Adds up what each workload used over windows of about 10 s, and those over about a minute.
 ///
 /// A window is made of steps. A step is the time between two scans, together with the readings
 /// of the second one, so every step and every reading is in one window at most.
 #[derive(Debug, Clone, Default)]
 pub struct Summaries {
     window: Option<Summary>,
+    /// The windows that ended since the last minute did, added up. `None` if there aren't any.
+    minute: Option<Summary>,
     /// These are from the last scan.
     core_count: Option<NonZeroU32>,
     listed: Vec<Listed>,
@@ -52,7 +56,18 @@ struct Listed {
     zombie: bool,
 }
 
-/// What every workload used during one window.
+/// What ended with a scan, or just before it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Finished {
+    pub window: Option<Summary>,
+    /// Includes that window. Sleep can end a minute without one.
+    pub minute: Option<Summary>,
+}
+
+/// What every workload used during one window, or during the windows of about a minute.
+///
+/// This is only a history. Rows can be put together, and a minute can miss part of what a
+/// workload did, so evidence about one process has to come from the ring.
 ///
 /// It keeps amounts and what they were measured over, so windows of different lengths can be
 /// combined without averaging averages.
@@ -61,6 +76,8 @@ pub struct Summary {
     /// The scan the first step starts from. Its own readings aren't in this window.
     pub start: Timestamp,
     pub end: Timestamp,
+    /// How many windows are in here. They aren't all the same length.
+    pub windows: u32,
     pub steps: u32,
     /// See `Interval::is_continuous`.
     pub continuous_steps: u32,
@@ -92,9 +109,10 @@ pub struct Summary {
 /// At least 50 others of its kind used as much of their own CPU as any one of these, so each had
 /// at most about 2% of what we measured in the window. That says nothing about its memory, its
 /// children or what we couldn't measure, and together they can be most of the window.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rest {
-    /// How many workloads of each kind are in here.
+    /// How many workloads of each kind are in here. For a minute, it's the most in one window,
+    /// because we no longer know which ones were the same.
     pub sessions: u32,
     pub apps: u32,
     pub singles: u32,
@@ -110,7 +128,11 @@ pub struct Rest {
 /// step, we don't know when, so its earlier CPU is counted there too.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Workload {
-    /// The most processes in one scan.
+    /// How many windows it had this row in. If that's fewer than `Summary::windows`, a minute
+    /// doesn't say everything it did. In the others it wasn't listed, or it was put together
+    /// with more workloads, and we don't know which.
+    pub windows: u32,
+    /// The most processes in one scan. Never how many different ones there were.
     pub most_processes: u32,
     /// How often a process was gone from the next scan without proof that it exited. Most did
     /// exit, but any that were missed make the amounts here too low. Only counted from the
@@ -225,7 +247,7 @@ impl Summaries {
         Self::default()
     }
 
-    /// Takes the next scan that was stored, and returns a summary if it ends a window.
+    /// Takes the next scan that was stored, and returns what it ended.
     ///
     /// Without `usage`, the scan is only somewhere to start from.
     pub fn add_scan(
@@ -233,14 +255,15 @@ impl Summaries {
         scan: &Scan,
         groups: &ProcessGroups,
         usage: Option<&Usage>,
-    ) -> Option<Summary> {
+    ) -> Finished {
         let cores_before = self.core_count.replace(scan.core_count);
         let listed_before = std::mem::replace(&mut self.listed, listed(scan, groups));
         let mac = std::mem::take(&mut self.mac);
         let window = self.window.take();
         let (Some(mut window), Some(usage)) = (window, usage) else {
             self.window = Some(Summary::starting_at(&scan.time));
-            return None;
+            self.minute = None;
+            return Finished::default();
         };
 
         match usage.interval.gap {
@@ -252,14 +275,29 @@ impl Summaries {
         }
         if window.interrupted_by.is_none() && window.covered_ns() < SHORTEST_FULL_WINDOW_NS {
             self.window = Some(window);
-            return None;
+            return Finished::default();
         }
         self.window = Some(Summary::starting_at(&scan.time));
-        if window.steps == 0 {
-            return None;
-        }
         window.put_together();
-        Some(window)
+        let minute = self.add_to_minute(&window);
+        Finished {
+            window: (window.steps > 0).then_some(window),
+            minute,
+        }
+    }
+
+    /// Takes a window that just ended, and returns the minute if that has ended too.
+    fn add_to_minute(&mut self, window: &Summary) -> Option<Summary> {
+        match &mut self.minute {
+            // Without steps, there's only the reason why it ended.
+            Some(minute) if window.steps == 0 => minute.interrupted_by = window.interrupted_by,
+            Some(minute) => minute.add_later(window),
+            None if window.steps == 0 => return None,
+            None => self.minute = Some(window.clone()),
+        }
+        self.minute.take_if(|minute| {
+            minute.interrupted_by.is_some() || minute.covered_ns() >= SHORTEST_FULL_MINUTE_NS
+        })
     }
 
     /// Takes the next system sample that was stored. It counts toward the step that ends with
@@ -274,12 +312,20 @@ impl Summaries {
     /// names are included, even though `Groups` can share them.
     pub fn retained_bytes(&self, allocated_size: fn(usize) -> usize) -> usize {
         let heap_size = HeapSize::new(allocated_size);
-        let window = self.window.as_ref();
-        let workloads = window.map(|window| &window.workloads);
+        let open = || self.window.iter().chain(&self.minute);
+        let rows = || {
+            open().flat_map(|summary| {
+                let rest = summary.rest.iter().map(|rest| &rest.totals);
+                let together = summary.other.iter().chain(&summary.unmeasured);
+                summary.workloads.values().chain(together).chain(rest)
+            })
+        };
 
+        let maps = open().map(|summary| summary.workloads.capacity());
+        let maps = maps.map(|capacity| heap_size.map::<Group, Workload>(capacity));
         let mut seen = HashSet::new();
-        let in_window = workloads.into_iter().flat_map(HashMap::keys);
-        let text = in_window
+        let groups = open().flat_map(|summary| summary.workloads.keys());
+        let text = groups
             .chain(self.listed.iter().map(|process| &process.group))
             .filter_map(Group::text)
             .filter(|text| seen.insert(text.as_ptr()))
@@ -287,20 +333,16 @@ impl Summaries {
 
         let sample = self.last_sample.as_ref();
         let cores = sample.and_then(|sample| sample.cores.as_ref());
-        let times = window.into_iter().flat_map(|w| [&w.start, &w.end]);
+        let times = open().flat_map(|summary| [&summary.start, &summary.end]);
         let boot_ids = times.chain(sample.map(|sample| &sample.time));
         let boot_ids = boot_ids.map(|time| heap_size.text(time.boot_id.as_deref().unwrap_or("")));
-        let steps = workloads.into_iter().flat_map(HashMap::values);
-        let steps = steps.map(|workload| heap_size.list::<Step>(workload.steps.capacity()));
-        let readings = workloads
-            .into_iter()
-            .flat_map(HashMap::values)
-            .flat_map(|workload| [&workload.cpu.readings, &workload.memory.readings]);
+        let steps = rows().map(|row| heap_size.list::<Step>(row.steps.capacity()));
+        let readings = rows().flat_map(|row| [&row.cpu.readings, &row.memory.readings]);
         let sources = readings.map(|r| heap_size.list::<Source>(r.sources.capacity()));
 
         size_of::<Self>()
             + heap_size.list::<Listed>(self.listed.capacity())
-            + heap_size.map::<Group, Workload>(workloads.map_or(0, HashMap::capacity))
+            + maps.sum::<usize>()
             + text.sum::<usize>()
             + boot_ids.sum::<usize>()
             + sources.sum::<usize>()
@@ -323,6 +365,7 @@ impl Summary {
         Self {
             start: time.clone(),
             end: time.clone(),
+            windows: 1,
             steps: 0,
             continuous_steps: 0,
             longest_step_ns: 0,
@@ -362,6 +405,34 @@ impl Summary {
         for row in rows.values_mut() {
             row.steps = Vec::new();
         }
+    }
+
+    /// Adds the window that came right after this. Averages are left to the reader, who has the
+    /// totals of both.
+    fn add_later(&mut self, later: &Self) {
+        self.end = later.end.clone();
+        self.windows += later.windows;
+        self.steps += later.steps;
+        self.continuous_steps += later.continuous_steps;
+        self.longest_step_ns = self.longest_step_ns.max(later.longest_step_ns);
+        self.slow_scans += later.slow_scans;
+        self.missed.add_later(later.missed);
+        self.interrupted_by = later.interrupted_by;
+        for (group, row) in &later.workloads {
+            let total = self.workloads.entry(group.clone()).or_default();
+            total.add_later(row);
+        }
+        if let Some(other) = &later.other {
+            self.other.get_or_insert_default().add_later(other);
+        }
+        if let Some(unmeasured) = &later.unmeasured {
+            let total = self.unmeasured.get_or_insert_default();
+            total.add_later(unmeasured);
+        }
+        if let Some(rest) = &later.rest {
+            self.rest.get_or_insert_default().add_later(rest);
+        }
+        self.mac.add_later(later.mac.clone());
     }
 
     fn add_step(
@@ -437,6 +508,13 @@ impl Rest {
             totals,
         })
     }
+
+    fn add_later(&mut self, later: &Self) {
+        self.sessions = self.sessions.max(later.sessions);
+        self.apps = self.apps.max(later.apps);
+        self.singles = self.singles.max(later.singles);
+        self.totals.add_later(&later.totals);
+    }
 }
 
 /// The workloads of one kind that keep their row, or `None` if there's room for all of them.
@@ -496,6 +574,7 @@ impl Workload {
     }
 
     fn add_step(&mut self, step: &Step) {
+        self.windows = 1;
         self.most_processes = self.most_processes.max(step.processes);
         self.listed_scans += 1;
         self.listed_ns += step.awake_ns;
@@ -510,6 +589,27 @@ impl Workload {
             self.memory.measured_scans += 1;
             self.memory.peak = self.memory.peak.max(Some(bytes));
         }
+    }
+
+    /// Adds what the same workload used in a later window.
+    fn add_later(&mut self, later: &Self) {
+        self.windows += later.windows;
+        self.most_processes = self.most_processes.max(later.most_processes);
+        self.unconfirmed_exits += later.unconfirmed_exits;
+        self.listed_scans += later.listed_scans;
+        self.listed_ns += later.listed_ns;
+
+        self.cpu.ns += later.cpu.ns;
+        self.cpu.measured_ns += later.cpu.measured_ns;
+        self.cpu.peak_cores = highest(self.cpu.peak_cores, later.cpu.peak_cores);
+        self.cpu.readings.add_all(later.cpu.readings.clone());
+
+        self.memory.sum += later.memory.sum;
+        self.memory.measured_scans += later.memory.measured_scans;
+        self.memory.peak = self.memory.peak.max(later.memory.peak);
+        self.memory.readings.add_all(later.memory.readings.clone());
+
+        self.found_cpu.add_all(&later.found_cpu);
     }
 
     /// Whether we saw everything it did while it was listed, and none of it was much.
@@ -607,10 +707,7 @@ impl MacUse {
         self.longest_gap_ns = self.longest_gap_ns.max(later.longest_gap_ns);
         self.cpu_ns += later.cpu_ns;
         self.cpu_measured_ns += later.cpu_measured_ns;
-        self.peak_cores = match (self.peak_cores, later.peak_cores) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        self.peak_cores = highest(self.peak_cores, later.peak_cores);
         self.swapped_in += later.swapped_in;
         self.swapped_out += later.swapped_out;
         self.compressed += later.compressed;
@@ -627,6 +724,13 @@ fn add_known(total: Option<u64>, amount: Option<u64>) -> Option<u64> {
     match (total, amount) {
         (Some(total), Some(amount)) => Some(total + amount),
         (total, amount) => total.or(amount),
+    }
+}
+
+fn highest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -998,7 +1102,8 @@ mod tests {
                     *value = found(id.pid, turn - 1);
                 }
             }
-            summary = summaries.add_scan(&scan, &added.groups, added.usage.as_ref());
+            let ended = summaries.add_scan(&scan, &added.groups, added.usage.as_ref());
+            summary = ended.window;
         }
         summary.unwrap()
     }
@@ -1110,7 +1215,8 @@ mod tests {
                 added.usage.as_mut().unwrap().interval.gap = Gap::Restarted;
             }
             assert_eq!(summary, None);
-            summary = summaries.add_scan(&scan, &added.groups, added.usage.as_ref());
+            let ended = summaries.add_scan(&scan, &added.groups, added.usage.as_ref());
+            summary = ended.window;
         }
         let summary = summary.unwrap();
         assert_eq!(summary.steps, 2);
@@ -1354,7 +1460,8 @@ mod tests {
                 let usage = added.usage.as_mut().unwrap();
                 usage.average_cores.insert(scan.processes[0].id, None);
             }
-            summary = summaries.add_scan(&scan, &added.groups, added.usage.as_ref());
+            let ended = summaries.add_scan(&scan, &added.groups, added.usage.as_ref());
+            summary = ended.window;
         }
         assert!(!is_in_other(&summary.unwrap()));
     }
@@ -1746,6 +1853,283 @@ mod tests {
         assert!(rows.map(|row| row.steps.capacity()).all(|room| room == 0));
     }
 
+    fn minutes(scans: impl IntoIterator<Item = Scan>) -> Vec<Summary> {
+        let mut history = new_history();
+        let ended = |scan| history.add_scan(scan).unwrap().minute;
+        scans.into_iter().filter_map(ended).collect()
+    }
+
+    /// Scans 2 s apart that make one minute, where `processes` gets the number of the scan and
+    /// that of its window. The first scan is before the first window.
+    fn one_minute(processes: impl Fn(u64, u64) -> Vec<ProcessSample>) -> Vec<Scan> {
+        let window = |turn: u64| turn.saturating_sub(1) / 5;
+        let scans = (0..31).map(|turn| scan(START + 2 * turn, processes(turn, window(turn))));
+        scans.collect()
+    }
+
+    #[test]
+    fn uneven_windows_are_not_averaged_evenly() {
+        // 2 cores for 10 s, then 1 core for 14 s. Then the Mac sleeps.
+        let mut scans = vec![
+            scan(START, vec![process(BUILD, 10, 0, 9 * GB)]),
+            scan(START + 5, vec![process(BUILD, 10, 10, GB)]),
+            scan(START + 10, vec![process(BUILD, 10, 20, 2 * GB)]),
+            scan(START + 24, vec![process(BUILD, 10, 34, 6 * GB)]),
+            scan(START + 26, vec![process(BUILD, 10, 36, GB)]),
+        ];
+        scans[4].time.total_ns += 600 * SECOND;
+        let [minute] = minutes(scans).try_into().unwrap();
+        assert_eq!((minute.windows, minute.covered_ns()), (2, 24 * SECOND));
+        assert_eq!((minute.steps, minute.continuous_steps), (3, 0));
+        assert_eq!(minute.longest_step_ns, 14 * SECOND);
+
+        let build = &minute.workloads[&build()];
+        assert_eq!(build.cpu.average_cores(), Some(34.0 / 24.0));
+        assert_eq!(build.cpu.peak_cores, Some(2.0));
+        // Over three scans. The averages of the windows are 1.5 and 6 GB.
+        assert_eq!(build.memory.average(), Some(3e9));
+        assert_eq!(build.memory.peak, Some(6 * GB));
+    }
+
+    #[test]
+    fn a_minute_can_have_more_or_fewer_than_six_windows() {
+        // Seconds between scans, then the windows and the seconds they should give.
+        for (step, windows, seconds) in [(2, 6, 60), (3, 7, 63), (4, 5, 60), (11, 5, 55)] {
+            let scans = (0..=2 * seconds / step)
+                .map(|turn| scan(START + step * turn, vec![process(BUILD, 10, turn, GB)]));
+            let minutes = minutes(scans);
+            assert_eq!(minutes.len(), 2, "{step} s");
+            assert_eq!(minutes[0].start.awake_ns, START * SECOND);
+            assert_eq!(minutes[0].end, minutes[1].start);
+            for minute in minutes {
+                assert_eq!(minute.windows, windows, "{step} s");
+                assert_eq!(minute.covered_ns(), seconds * SECOND);
+                assert_eq!(minute.interrupted_by, None);
+                let row = &minute.workloads[&build()];
+                assert_eq!((row.windows, row.listed_ns), (windows, seconds * SECOND));
+                assert_eq!(row.cpu.ns, seconds / step * SECOND);
+            }
+        }
+    }
+
+    #[test]
+    fn a_minute_equals_its_scans_added_up_directly() {
+        let mut scans = one_minute(|turn, window| {
+            // They peak at different times, in different windows.
+            let first = if turn == 7 { 5 * GB } else { GB };
+            let second = if turn == 18 { 4 * GB } else { GB };
+            let mut flaky = process(BUILD, 11, turn * turn / 40, second);
+            if turn % 7 == 3 {
+                flaky.cpu_ns = None;
+            }
+            if turn % 11 == 4 {
+                flaky.footprint = None;
+            }
+            let mut processes = vec![process(BUILD, 10, turn, first), flaky];
+            processes.push(unreadable(process(BUILD, 12, 0, 0)));
+            processes.push(process("/usr/libexec/helper", 40, turn, GB));
+            // Only in the second and third window, and gone before the third one ends.
+            if (1..3).contains(&window) && turn < 13 {
+                processes.push(process("/bin/zsh", 7, turn, GB));
+            }
+            processes
+        });
+        scans[14].took = Duration::from_millis(300);
+        // Long enough to show, without changing which scans are in which window.
+        scans[23].time.awake_ns += SECOND;
+        scans[23].time.total_ns += SECOND;
+
+        let mut history = new_history();
+        let mut summaries = Summaries::new();
+        let mut direct = Summary::starting_at(&scans[0].time);
+        let mut minute = None;
+        for (turn, scan) in scans.iter().enumerate() {
+            if turn == 9 {
+                history.add_failed(None);
+            }
+            let listed_before = history.summaries().listed.clone();
+            let mut added = history.add_scan(scan.clone()).unwrap();
+            if let Some(usage) = &mut added.usage {
+                let id = scan.processes[0].id;
+                let found = match turn {
+                    12 => credited(5, 90),
+                    27 => credited(7, 80),
+                    3 | 28 => Some(FoundCpu::SetAside { ns: 11 }),
+                    16 => None,
+                    _ => credited(0, 1),
+                };
+                usage.found_cpu.insert(id, found);
+                let Gap::Awake { awake_ns } = usage.interval.gap else {
+                    unreachable!()
+                };
+                direct.add_step(awake_ns, scan, &added.groups, usage, &listed_before);
+            }
+            assert_eq!(minute, None);
+            let ended = summaries.add_scan(scan, &added.groups, added.usage.as_ref());
+            minute = ended.minute;
+        }
+
+        direct.windows = 6;
+        for (group, row) in &mut direct.workloads {
+            row.steps.clear();
+            row.windows = if *group == single(7) { 2 } else { 6 };
+        }
+        // So that this test can't pass by comparing nothing.
+        let row = &direct.workloads[&build()];
+        assert_eq!(row.memory.peak, Some(6 * GB));
+        assert!(!row.cpu.readings.is_complete() && !row.memory.readings.is_complete());
+        let expected = (12, Some(80), 22);
+        let found = &row.found_cpu;
+        assert_eq!(
+            (
+                found.credited_ns,
+                found.credited_since_awake_ns,
+                found.set_aside_ns
+            ),
+            expected
+        );
+        assert!(found.unknown > 1);
+        assert_eq!(direct.workloads[&single(7)].unconfirmed_exits, 1);
+        assert_eq!((direct.slow_scans, direct.missed.failed), (1, 1));
+        assert_eq!(direct.longest_step_ns, 3 * SECOND);
+        assert_eq!(minute, Some(direct));
+    }
+
+    #[test]
+    fn sleep_ends_a_minute_even_between_windows() {
+        // The Mac sleeps in the middle of the second window, or just as it ended.
+        for (last, ends_window) in [(8, true), (10, false)] {
+            let mut scans = quiet(0..last + 32);
+            for scan in &mut scans[last as usize + 1..] {
+                scan.time.total_ns += 600 * SECOND;
+            }
+            let times: Vec<_> = scans.iter().map(|scan| scan.time.clone()).collect();
+            let mut history = new_history();
+            let mut ended = Vec::new();
+            for (turn, scan) in (0..).zip(scans) {
+                let added = history.add_scan(scan).unwrap();
+                if let Some(minute) = added.minute {
+                    ended.push((turn, added.summary.is_some(), minute));
+                }
+            }
+            let [first, second] = ended.try_into().unwrap();
+
+            let (turn, with_window, minute) = first;
+            assert_eq!((turn, with_window), (last + 1, ends_window));
+            assert_eq!(
+                (&minute.start, &minute.end),
+                (&times[0], &times[last as usize])
+            );
+            assert_eq!(minute.windows, 2);
+            assert!(matches!(
+                minute.interrupted_by.unwrap().gap,
+                Gap::Slept { .. }
+            ));
+            assert_eq!(minute.workloads[&single(7)].cpu.ns, last * SECOND);
+
+            // The CPU from around the sleep is in neither.
+            let (_, _, minute) = second;
+            assert_eq!(minute.start, times[last as usize + 1]);
+            assert_eq!((minute.windows, minute.interrupted_by), (6, None));
+            assert_eq!(minute.workloads[&single(7)].cpu.ns, 30 * SECOND);
+        }
+    }
+
+    #[test]
+    fn other_interruptions_end_a_minute_once() {
+        let mut scans = quiet(0..12);
+        scans[4].core_count = NonZeroU32::new(4).unwrap();
+        // Both steps around this one are broken, with nothing in between.
+        scans[8].time.boot_id = None;
+        let minutes = minutes(scans);
+        let lengths: Vec<_> = minutes.iter().map(Summary::covered_ns).collect();
+        // The core count changes back right away, which leaves a minute without any steps.
+        assert_eq!(lengths, [6 * SECOND, 4 * SECOND]);
+        let gaps = minutes.iter().map(|m| m.interrupted_by.unwrap().gap);
+        let awake = Gap::Awake {
+            awake_ns: 2 * SECOND,
+        };
+        assert_eq!(Vec::from_iter(gaps), [awake, Gap::UnknownBoot]);
+    }
+
+    #[test]
+    fn a_minute_shows_in_how_many_windows_a_workload_had_its_row() {
+        let scans = one_minute(|_, window| {
+            // Big in two of the windows, and in `other` for the rest.
+            let footprint = if window % 3 == 0 { GB } else { 10 * MB };
+            let mut processes = vec![process("/bin/zsh", 7, 0, footprint)];
+            if window < 2 {
+                processes.push(process(BUILD, 10, 0, GB));
+                processes.push(process(BUILD, 11, 0, GB));
+            }
+            if window == 4 {
+                processes.push(process(BUILD, 12, 0, GB));
+            }
+            if window < 5 {
+                processes.push(unreadable(process("/opt/secret", 8, 0, 0)));
+            }
+            processes
+        });
+        let [minute] = minutes(scans).try_into().unwrap();
+        assert_eq!((minute.windows, minute.workloads.len()), (6, 2));
+
+        let zsh = &minute.workloads[&single(7)];
+        assert_eq!((zsh.windows, zsh.listed_scans), (2, 10));
+        assert_eq!((zsh.memory.sum, zsh.memory.measured_scans), (10 * GB, 10));
+        let other = minute.other.unwrap();
+        assert_eq!((other.windows, other.listed_scans), (4, 20));
+        assert_eq!(other.memory.sum, 20 * 10 * MB);
+        assert_eq!(other.most_processes, 1);
+
+        // Three different processes, but never more than two at once.
+        let build = &minute.workloads[&build()];
+        assert_eq!((build.windows, build.most_processes), (3, 2));
+        assert_eq!(build.listed_ns, 30 * SECOND);
+
+        let unmeasured = minute.unmeasured.unwrap();
+        assert_eq!((unmeasured.windows, unmeasured.listed_scans), (5, 25));
+        assert_eq!(unmeasured.cpu.readings.expected, 25);
+        assert_eq!(unmeasured.memory.average(), None);
+        assert_eq!(minute.rest, None);
+    }
+
+    #[test]
+    fn a_minute_adds_up_rest_but_not_how_many_were_in_it() {
+        let scans = one_minute(|_, window| match window {
+            1 => {
+                let apps = (1_000..1_160).map(|n| app(n, 20 * MB));
+                apps.chain((3_000..3_152).map(big_single)).collect()
+            }
+            3 => {
+                let apps = (1_000..1_151).map(|n| app(n, 30 * MB));
+                apps.chain((2_000..2_151).map(|n| session(n, 0))).collect()
+            }
+            5 => {
+                let sessions = (2_000..2_152).map(|n| session(n, 0));
+                sessions.chain((3_000..3_151).map(big_single)).collect()
+            }
+            _ => Vec::new(),
+        });
+        let [minute] = minutes(scans).try_into().unwrap();
+        let rest = minute.rest.unwrap();
+        // The most in one window, each from whichever had more.
+        assert_eq!((rest.sessions, rest.apps, rest.singles), (152, 110, 102));
+        let totals = rest.totals;
+        assert_eq!((totals.windows, totals.listed_scans), (3, 15));
+        // 110 apps and 102 single processes, then 101 apps and 151 sessions, then 152 sessions and
+        // 101 single processes.
+        assert_eq!(totals.most_processes, 253);
+        let (first, second, third) = (110 * 20 + 102 * 50, 101 * 30, 101 * 50);
+        assert_eq!(totals.memory.sum, 5 * (first + second + third) * MB);
+        assert_eq!(totals.memory.peak, Some(first * MB));
+        assert_eq!(totals.memory.readings.taken, 5 * (212 + 252 + 253));
+
+        // An app that kept its row in both windows isn't counted twice either.
+        assert_eq!(minute.workloads.len(), 100);
+        let kept = AppId::Folder("/Applications/1000.app".into());
+        assert_eq!(minute.workloads[&Group::App(kept)].windows, 2);
+    }
+
     #[test]
     fn replay_keeps_the_same_rows_when_they_tie() {
         // Listed backwards, so the order of the scan can't settle it either.
@@ -1755,10 +2139,16 @@ mod tests {
         let singles = numbers().map(|n| big_single(3_000 + n));
         let processes: Vec<_> = apps.chain(sessions).chain(singles).collect();
         let mut history = new_history();
-        let mut scans = unchanged(&processes).into_iter();
-        let live = scans.find_map(|scan| add(&mut history, scan)).unwrap();
+        let scans = one_minute(|_, _| processes.clone());
+        let live: Vec<_> = scans
+            .into_iter()
+            .map(|scan| history.add_scan(scan).unwrap())
+            .map(|added| (added.summary, added.minute))
+            .collect();
+        let minute = live[30].1.as_ref().unwrap();
+        assert_eq!(minute.windows, 6);
 
-        let mut pids: Vec<_> = live
+        let mut pids: Vec<_> = minute
             .workloads
             .keys()
             .filter_map(|group| match group {
@@ -1769,14 +2159,16 @@ mod tests {
             .collect();
         pids.sort_unstable();
         assert_eq!(pids, Vec::from_iter((2_000..2_050).chain(3_000..3_050)));
-        assert_eq!(apps_kept(&live), Vec::from_iter(1_000..1_050));
+        assert_eq!(apps_kept(minute), Vec::from_iter(1_000..1_050));
 
         let mut summaries = Summaries::new();
         let first = history.ring().scans().next().unwrap().unwrap();
         summaries.add_scan(&first.scan, &first.groups, None);
-        let mut replayed = history.ring().replay().map(Result::unwrap);
-        let again = replayed.find_map(|r| summaries.add_scan(&r.scan, &r.groups, Some(&r.usage)));
-        assert_eq!(again, Some(live));
+        let replayed = history.ring().replay().map(Result::unwrap);
+        let again = replayed
+            .map(|r| summaries.add_scan(&r.scan, &r.groups, Some(&r.usage)))
+            .map(|ended| (ended.window, ended.minute));
+        assert_eq!(Vec::from_iter(again), live[1..]);
     }
 
     const PAGE: u64 = 16_384;
@@ -1876,6 +2268,45 @@ mod tests {
         assert_eq!(mac.worst_pressure, Some(Pressure::Critical));
         assert_eq!(mac.pressure_samples, 3);
         assert_eq!(mac.swap_used, Some(31));
+    }
+
+    #[test]
+    fn a_minute_adds_up_the_mac() {
+        // One core is busy until 25 s, then both are. The sample at 30 s is the last for 7 s.
+        let mut samples: Vec<_> = (0..=60)
+            .filter(|s| !(31..37).contains(s))
+            .map(|s| sample(10 * s, [s as u32, s.saturating_sub(25) as u32], s))
+            .collect();
+        samples[14].pressure = Some(Pressure::Critical);
+        samples[20].pressure = None;
+        let mut history = new_history();
+        let mut samples = samples.into_iter().peekable();
+        let mut minute = None;
+        for scan in quiet(0..31) {
+            let is_before = |s: &SystemSample| s.time.awake_ns <= scan.time.awake_ns;
+            while let Some(sample) = samples.next_if(is_before) {
+                history.add_system_sample(sample).unwrap();
+            }
+            minute = history.add_scan(scan).unwrap().minute;
+        }
+        let expected = MacUse {
+            samples: 54,
+            start_awake_ns: Some(START * SECOND),
+            end_awake_ns: Some((START + 60) * SECOND),
+            longest_gap_ns: 7 * SECOND,
+            cpu_ns: 95 * SECOND,
+            cpu_measured_ns: 60 * SECOND,
+            peak_cores: Some(2.0),
+            swapped_in: 60 * PAGE,
+            swapped_out: 120 * PAGE,
+            compressed: 180 * PAGE,
+            decompressed: 240 * PAGE,
+            memory_measured_ns: 60 * SECOND,
+            worst_pressure: Some(Pressure::Critical),
+            pressure_samples: 53,
+            swap_used: Some(60),
+        };
+        assert_eq!(minute.unwrap().mac, expected);
     }
 
     #[test]

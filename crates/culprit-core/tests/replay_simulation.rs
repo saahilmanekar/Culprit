@@ -12,7 +12,7 @@ use culprit_core::process::Scan;
 use culprit_core::replay::{Replay, ReplayKind, Replayed};
 use culprit_core::ring::{Missed, RingError};
 use culprit_core::sessions::Sessions;
-use culprit_core::summaries::{Summaries, Summary, Workload};
+use culprit_core::summaries::{Finished, Summaries, Summary, Workload};
 use culprit_core::system::{CoreTicks, Pressure, SystemSample};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -465,12 +465,16 @@ fn busy_sample(world: &World) -> SystemSample {
 fn replay_gives_the_same_summaries_as_live() {
     let (mut compared, mut interrupted, mut dropped) = (0, 0, 0);
     let (mut together, mut unmeasured) = (0, 0);
+    let (mut minutes, mut interrupted_minutes) = (0, 0);
     for (name, trouble) in kinds_of_trouble() {
         for seed in 0..4 {
             let mut world = World::new(seed, trouble);
-            let mut history = History::with_limit(200_000, round_up, bundle_id);
+            // Half of them have room for whole minutes, and the others drop most scans.
+            let limit = if seed % 2 == 0 { 200_000 } else { 800_000 };
+            let mut history = History::with_limit(limit, round_up, bundle_id);
             let mut live: Live = Vec::new();
             let mut live_summaries = Vec::new();
+            let mut live_minutes: Vec<Summary> = Vec::new();
             for _ in 0..80 {
                 for step in 0..100 {
                     world.step();
@@ -489,7 +493,7 @@ fn replay_gives_the_same_summaries_as_live() {
                     continue;
                 }
                 let added = history.add_scan(scan.clone()).unwrap();
-                let summary = added.summary.clone();
+                let (summary, minute) = (added.summary.clone(), added.minute.clone());
                 live.push((scan, added));
                 if let Some(summary) = summary {
                     assert_adds_up(&summary, &live, name);
@@ -497,6 +501,10 @@ fn replay_gives_the_same_summaries_as_live() {
                     unmeasured += u32::from(summary.unmeasured.is_some());
                     interrupted += u32::from(summary.interrupted_by.is_some());
                     live_summaries.push(summary);
+                }
+                if let Some(minute) = minute {
+                    assert_adds_up(&minute, &live, name);
+                    live_minutes.push(minute);
                 }
             }
 
@@ -525,23 +533,36 @@ fn replay_gives_the_same_summaries_as_live() {
                 let mut summaries = Summaries::new();
                 summaries.add_system_sample(last_sample);
                 let opened = summaries.add_scan(&opening.scan, &opening.groups, None);
-                assert_eq!(opened, None);
-                let mut again = Vec::new();
+                assert_eq!(opened, Finished::default());
+                let (mut again, mut minutes_again) = (Vec::new(), Vec::new());
                 for r in &replayed[start..] {
                     for sample in before(&r.scan) {
                         summaries.add_system_sample(sample);
                     }
-                    again.extend(summaries.add_scan(&r.scan, &r.groups, Some(&r.usage)));
+                    let ended = summaries.add_scan(&r.scan, &r.groups, Some(&r.usage));
+                    again.extend(ended.window);
+                    minutes_again.extend(ended.minute);
                 }
                 assert_eq!(again, live_summaries[index..], "{name}");
                 compared += again.len();
+                // Minutes only match from where one of live's minutes started.
+                let minute = live_minutes.iter().position(|m| m.start == first.start);
+                if let Some(minute) = minute {
+                    let expected = &live_minutes[minute..];
+                    assert_eq!(minutes_again, expected, "{name}");
+                    minutes += expected.len();
+                    let cut_short = expected.iter().filter(|m| m.interrupted_by.is_some());
+                    interrupted_minutes += cut_short.count();
+                }
             }
         }
     }
     println!(
         "{compared} summaries compared, {interrupted} interrupted, {together} with small \
-         processes, {unmeasured} with unmeasured ones, {dropped} scans dropped"
+         processes, {unmeasured} with unmeasured ones, {dropped} scans dropped. {minutes} \
+         minutes compared, {interrupted_minutes} interrupted"
     );
     assert!(together > 20 && unmeasured > 20);
     assert!(compared > 100 && interrupted > 5 && dropped > 100);
+    assert!(minutes > 20 && interrupted_minutes > 5 && minutes > interrupted_minutes + 5);
 }

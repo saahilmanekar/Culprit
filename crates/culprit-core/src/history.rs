@@ -4,7 +4,7 @@ use crate::groups::{Groups, ProcessGroups};
 use crate::process::Scan;
 use crate::ring::{Ring, RingError};
 use crate::sessions::Sessions;
-use crate::summaries::{Summaries, Summary};
+use crate::summaries::{Finished, Summaries, Summary};
 use crate::system::SystemSample;
 use crate::usage::{Usage, measure};
 
@@ -32,6 +32,8 @@ pub struct Added {
     pub usage: Option<Usage>,
     /// The window that ended with this scan, or just before it, if one did.
     pub summary: Option<Summary>,
+    /// The same for the minute, which includes that window. See `Finished`.
+    pub minute: Option<Summary>,
 }
 
 impl History {
@@ -79,12 +81,13 @@ impl History {
                 None
             }
         };
-        let summary = self.summaries.add_scan(&scan, &groups, usage.as_ref());
+        let Finished { window, minute } = self.summaries.add_scan(&scan, &groups, usage.as_ref());
         self.last_scan = Some(scan);
         Ok(Added {
             groups,
             usage,
-            summary,
+            summary: window,
+            minute,
         })
     }
 
@@ -115,7 +118,7 @@ impl History {
         &self.groups
     }
 
-    /// The window that's still open.
+    /// The window and the minute that are still open.
     pub fn summaries(&self) -> &Summaries {
         &self.summaries
     }

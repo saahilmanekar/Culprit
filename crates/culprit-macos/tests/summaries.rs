@@ -3,10 +3,10 @@
 mod common;
 
 use common::Helper;
-use culprit_core::groups::Group;
-use culprit_core::history::History;
-use culprit_core::process::{ProcessId, ProcessSample};
-use culprit_core::summaries::{MacUse, Workload};
+use culprit_core::groups::{Group, ProcessGroups};
+use culprit_core::history::{Added, History};
+use culprit_core::process::{ProcessId, ProcessSample, Scan};
+use culprit_core::summaries::{Finished, MacUse, Summaries, Summary, Workload};
 use culprit_core::system::{CoreTicks, SystemSample};
 use culprit_macos::allocation::allocated_size;
 use culprit_macos::apps::bundle_id;
@@ -15,7 +15,7 @@ use culprit_macos::system;
 use std::collections::HashMap;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Busy about half the time, and keeps starting short children. macOS stops it after 10 s of
 /// CPU time, in case the test can't.
@@ -87,25 +87,8 @@ fn check_mac(mac: &MacUse, samples: &[SystemSample]) {
     );
 }
 
-#[test]
-fn a_real_window_matches_the_raw_scans() {
-    let helper = Helper::start(Command::new("sh").args(["-c", BURSTS]));
-    let helper_pid = helper.child.id() as i32;
-    let mut history = History::new(allocated_size, bundle_id);
-    let (mut scans, mut samples) = (Vec::new(), Vec::new());
-    let summary = loop {
-        let sample = system::read().unwrap();
-        history.add_system_sample(sample.clone()).unwrap();
-        samples.push(sample);
-        let scan = scan().unwrap();
-        let added = history.add_scan(scan.clone()).unwrap();
-        scans.push((scan, added.groups));
-        if let Some(summary) = added.summary {
-            break summary;
-        }
-        thread::sleep(Duration::from_millis(500));
-    };
-
+/// Adds up every workload again from the raw readings, from the first scan to the last.
+fn raw_totals(scans: &[(Scan, ProcessGroups)]) -> HashMap<&Group, Totals> {
     let mut expected: HashMap<_, Totals> = HashMap::new();
     for pair in scans.windows(2) {
         let [(before, _), (after, groups)] = pair else {
@@ -140,7 +123,29 @@ fn a_real_window_matches_the_raw_scans() {
             totals.peak_footprint = totals.peak_footprint.max(Some(footprint));
         }
     }
+    expected
+}
 
+#[test]
+fn a_real_window_matches_the_raw_scans() {
+    let helper = Helper::start(Command::new("sh").args(["-c", BURSTS]));
+    let helper_pid = helper.child.id() as i32;
+    let mut history = History::new(allocated_size, bundle_id);
+    let (mut scans, mut samples) = (Vec::new(), Vec::new());
+    let summary = loop {
+        let sample = system::read().unwrap();
+        history.add_system_sample(sample.clone()).unwrap();
+        samples.push(sample);
+        let scan = scan().unwrap();
+        let added = history.add_scan(scan.clone()).unwrap();
+        scans.push((scan, added.groups));
+        if let Some(summary) = added.summary {
+            break summary;
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+
+    let mut expected = raw_totals(&scans);
     // Normal use stays far below the row limits.
     assert_eq!(summary.rest, None);
     let before = expected.len();
@@ -209,4 +214,166 @@ fn a_real_window_matches_the_raw_scans() {
     );
     assert!(used > 500_000_000);
     assert!(summary.workloads[&groups[&id]].cpu.ns >= used);
+}
+
+/// Checks a minute against the raw scans it covers.
+fn check_minute(minute: &Summary, live: &[(Scan, Added)]) {
+    let position = |time: u64| {
+        let found = live.iter().position(|(scan, _)| scan.time.awake_ns == time);
+        found.unwrap()
+    };
+    let inside = position(minute.start.awake_ns)..=position(minute.end.awake_ns);
+    let scans: Vec<_> = live[inside]
+        .iter()
+        .map(|(scan, added)| (scan.clone(), added.groups.clone()))
+        .collect();
+    assert_eq!(minute.steps as usize, scans.len() - 1);
+    let raw = raw_totals(&scans);
+
+    // Nothing may be lost or counted twice, whatever row it's in.
+    let add = |sum: Totals, row: &Totals| Totals {
+        cpu_ns: sum.cpu_ns + row.cpu_ns,
+        cpu_readings: sum.cpu_readings + row.cpu_readings,
+        footprints: sum.footprints + row.footprints,
+        footprint_readings: sum.footprint_readings + row.footprint_readings,
+        processes: sum.processes + row.processes,
+        // These don't add up.
+        peak_footprint: None,
+    };
+    let rest = minute.rest.iter().map(|rest| &rest.totals);
+    let together = minute.other.iter().chain(&minute.unmeasured).chain(rest);
+    let rows = minute.workloads.values().chain(together).map(totals);
+    let everything = raw.values().fold(Totals::default(), add);
+    assert_eq!(
+        rows.fold(Totals::default(), |sum, row| add(sum, &row)),
+        everything
+    );
+
+    // Single processes can be in `other` for some of the windows, but these can't be.
+    if minute.rest.is_none() {
+        for (group, expected) in &raw {
+            if !matches!(group, Group::Single(_)) {
+                assert_eq!(&totals(&minute.workloads[*group]), expected, "{group:?}");
+            }
+        }
+    }
+}
+
+/// Replays what's still in the ring. Everything has to be the same as live, and so do the
+/// minutes from the first one that's still complete. Returns how many scans and minutes that was.
+fn check_replay(history: &History, live: &[(Scan, Added)]) -> (usize, usize) {
+    let stored = history.ring().scans().map(Result::unwrap);
+    let stored: Vec<_> = stored.map(|stored| (stored.scan, stored.groups)).collect();
+    let replayed: Vec<_> = history.ring().replay().map(Result::unwrap).collect();
+    let live = &live[live.len() - stored.len()..];
+    for (replayed, (scan, added)) in replayed.iter().zip(&live[1..]) {
+        assert_eq!((&replayed.scan, &replayed.groups), (scan, &added.groups));
+        assert_eq!(Some(&replayed.usage), added.usage.as_ref());
+    }
+    assert_eq!(replayed.len(), live.len() - 1);
+
+    let mut samples = history.ring().system_samples().peekable();
+    let first_sample = samples.peek().unwrap().time.awake_ns;
+    let minutes = live.iter().filter_map(|(_, added)| added.minute.as_ref());
+    // A sample from before it has to be there too, because the first one inside is compared
+    // with that.
+    let whole =
+        |minute: &&Summary| minute.start.awake_ns >= stored[0].0.time.awake_ns.max(first_sample);
+    let expected: Vec<_> = minutes.filter(whole).collect();
+    let Some(first) = expected.first() else {
+        return (replayed.len(), 0);
+    };
+
+    let is_start = |(scan, _): &(Scan, _)| scan.time == first.start;
+    let start = stored.iter().position(is_start).unwrap();
+    let mut summaries = Summaries::new();
+    let mut add_samples = |summaries: &mut Summaries, scan: &Scan| {
+        let time = scan.time.awake_ns;
+        while let Some(sample) = samples.next_if(|sample| sample.time.awake_ns <= time) {
+            summaries.add_system_sample(sample.clone());
+        }
+    };
+    let (scan, groups) = &stored[start];
+    add_samples(&mut summaries, scan);
+    assert_eq!(summaries.add_scan(scan, groups, None), Finished::default());
+    let mut again = Vec::new();
+    for r in &replayed[start..] {
+        add_samples(&mut summaries, &r.scan);
+        again.extend(
+            summaries
+                .add_scan(&r.scan, &r.groups, Some(&r.usage))
+                .minute,
+        );
+    }
+    assert!(again.iter().eq(expected.iter().copied()));
+    (replayed.len(), again.len())
+}
+
+/// Follows the real schedule, for longer than the ring can hold. Build it with `--release`, or
+/// the checks can delay the scans.
+#[test]
+#[ignore = "takes 12 minutes"]
+fn real_minutes_match_the_raw_scans_and_replay() {
+    let _helper = Helper::start(Command::new("sh").args(["-c", BURSTS]));
+    let mut history = History::new(allocated_size, bundle_id);
+    let mut live: Vec<(Scan, Added)> = Vec::new();
+    let (mut skipped, mut failed, mut minutes, mut compared) = (0, 0, 0, 0);
+    let start = Instant::now();
+    for second in 0..=12 * 60 + 10 {
+        let due = start + Duration::from_secs(second);
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+        if due.elapsed() > Duration::from_secs(1) {
+            if second % 2 == 0 {
+                history.add_skipped(&culprit_macos::clock::now().unwrap());
+                skipped += 1;
+            }
+            continue;
+        }
+        if let Some(sample) = system::read() {
+            history.add_system_sample(sample).unwrap();
+        }
+        if second % 2 != 0 {
+            continue;
+        }
+        let Ok(scan) = scan() else {
+            history.add_failed(None);
+            failed += 1;
+            continue;
+        };
+        let added = history.add_scan(scan.clone()).unwrap();
+        let minute = added.minute.clone();
+        live.push((scan, added));
+        let Some(minute) = minute else {
+            continue;
+        };
+        check_minute(&minute, &live);
+        let (scans, same) = check_replay(&history, &live);
+        minutes += 1;
+        compared += same;
+        let own_row_in_some = minute.workloads.values();
+        let own_row_in_some = own_row_in_some.filter(|row| row.windows < minute.windows);
+        println!(
+            "minute {minutes}: {} windows over {:.1} s, {} rows ({} not in every window), rest: \
+             {}; {scans} scans and {same} minutes replayed the same; ring {:.2} MB, summaries \
+             {:.3} MB",
+            minute.windows,
+            minute.covered_ns() as f64 / 1e9,
+            minute.workloads.len()
+                + usize::from(minute.other.is_some())
+                + usize::from(minute.unmeasured.is_some()),
+            own_row_in_some.count(),
+            minute.rest.is_some(),
+            history.ring().retained_bytes() as f64 / 1e6,
+            history.summaries().retained_bytes(allocated_size) as f64 / 1e6,
+        );
+    }
+    let dropped = live.len() - history.ring().scans().count();
+    let processes = live.iter().map(|(scan, _)| scan.processes.len());
+    println!(
+        "{} scans of {} to {} processes, {skipped} skipped, {failed} failed, {dropped} dropped",
+        live.len(),
+        processes.clone().min().unwrap(),
+        processes.max().unwrap()
+    );
+    assert!(minutes >= 11 && compared > minutes && dropped > 0);
 }

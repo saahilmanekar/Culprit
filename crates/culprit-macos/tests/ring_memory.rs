@@ -11,7 +11,7 @@ use culprit_core::groups::{AppId, Group, Groups, ProcessGroups};
 use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
 use culprit_core::ring::{Missed, Ring};
 use culprit_core::sessions::{Session, Sessions};
-use culprit_core::summaries::Summaries;
+use culprit_core::summaries::{Finished, Summaries};
 use culprit_core::system::{CoreTicks, SystemSample};
 use culprit_core::usage::{Interval, Usage};
 use culprit_macos::allocation::allocated_size;
@@ -264,7 +264,7 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
     let mut summaries = Summaries::new();
     let (mut most_kept, mut most_extra, mut most_rows, mut windows) = (0, 0, 0, 0);
     let mut most_returned = 0;
-    let mut after_first = 0;
+    let (mut minutes, mut after_first) = (0, 0);
     for turn in 0..151 {
         let first = turn * new;
         let scan = Scan {
@@ -301,10 +301,15 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
         let before = ALLOCATED.get();
         PEAK.set(before);
         summaries.add_system_sample(system_sample(100 + turn * 2));
-        let summary = summaries.add_scan(&scan, &groups, usage.as_ref());
+        let Finished { window, minute } = summaries.add_scan(&scan, &groups, usage.as_ref());
         most_extra = most_extra.max(PEAK.get() - before);
         drop((scan, groups, usage));
-        if let Some(summary) = summary {
+        if let Some(minute) = minute {
+            // At most 50 single processes and 50 apps by each measure, in six windows.
+            assert!(minute.workloads.len() <= 6 * 300, "{name}");
+            minutes += 1;
+        }
+        if let Some(summary) = window {
             assert_eq!((summary.other.is_some(), summary.mac.samples), (small, 5));
             let rows = summary.workloads.len();
             // Without a limit, there would be one for each of these.
@@ -332,12 +337,12 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
             "{name}: counted {counted} bytes, really {real}"
         );
         most_kept = most_kept.max(real);
-        if windows == 1 && after_first == 0 {
+        if minutes == 1 && after_first == 0 {
             after_first = most_kept;
         }
     }
-    assert_eq!(windows, 30);
-    // It starts over with every window, so later ones don't need more than the first.
+    assert_eq!((windows, minutes), (30, 5));
+    // It starts over with every minute, so later ones don't need more than the first.
     assert!(
         most_kept <= after_first + after_first / 50,
         "{name}: it keeps growing"
