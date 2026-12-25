@@ -11,9 +11,12 @@ pub fn is_agent(process: &ProcessSample) -> bool {
     };
     // Installed through npm, some agents are called "claude.exe" even on a Mac.
     let path = path.trim_end_matches(".exe");
-    AGENTS.lines().any(|agent| {
-        path.ends_with(&format!("/{agent}")) || path.contains(&format!("/{agent}/versions/"))
-    })
+    let ends_in_agent = |path: &str| {
+        let name = path.rsplit_once('/').map(|(_, name)| name);
+        name.is_some_and(|name| AGENTS.lines().any(|agent| agent == name))
+    };
+    let mut versions = path.match_indices("/versions/");
+    ends_in_agent(path) || versions.any(|(start, _)| ends_in_agent(&path[..start]))
 }
 
 #[cfg(test)]
@@ -60,5 +63,6 @@ mod tests {
         ));
         assert!(!runs_an_agent("/Users/me/code/claude/server"));
         assert!(!runs_an_agent("/Users/me/bin/not-claude"));
+        assert!(!runs_an_agent("/Users/me/bin/claude-monitor"));
     }
 }

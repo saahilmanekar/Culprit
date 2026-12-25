@@ -41,14 +41,14 @@ fn real_scans_replay_the_same_as_live() {
             history.add_skipped(&scan.time);
             continue;
         }
-        let usage = history.add_scan(scan.clone()).unwrap();
-        live.push((scan, usage));
+        let added = history.add_scan(scan.clone()).unwrap();
+        live.push((scan, added.sessions, added.usage));
     }
 
     let replay = history.ring().replay();
     assert_eq!(replay.kind(), ReplayKind::Exact);
     let replayed: Vec<_> = replay
-        .map(|result| result.map(|(scan, usage)| (scan, Some(usage))).unwrap())
+        .map(|result| result.map(|r| (r.scan, r.sessions, Some(r.usage))).unwrap())
         .collect();
     let dropped = live.len() - replayed.len() - 1;
     println!(
@@ -58,7 +58,7 @@ fn real_scans_replay_the_same_as_live() {
     assert!(dropped > 0 && replayed.len() >= 5);
     assert_eq!(replayed, live[dropped + 1..]);
 
-    let results = replayed.iter().flat_map(|(_, usage)| usage);
+    let results = replayed.iter().flat_map(|(_, _, usage)| usage);
     let mut found = results.flat_map(|usage| usage.found_cpu.values().flatten());
     assert!(
         found.any(|found| matches!(found, FoundCpu::Credited { ns, .. } if *ns > 0)),

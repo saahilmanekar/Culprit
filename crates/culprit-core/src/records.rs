@@ -1,5 +1,6 @@
 use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, ProcessSample, Reading, Source};
+use crate::sessions::SessionRoots;
 use std::collections::HashMap;
 
 /// One process in one scan, packed small enough to keep 10 minutes of them in memory.
@@ -41,12 +42,14 @@ struct Entry {
     user_id: u32,
     name: Box<str>,
     path: Option<Box<str>>,
+    /// Its session's root. The root may be long gone, so this can't be an entry number.
+    session: Option<ProcessId>,
     /// The newest scan that used it.
     last_scan: u64,
 }
 
 impl Entry {
-    fn new(number: u32, process: &ProcessSample, scan: u64) -> Self {
+    fn new(number: u32, process: &ProcessSample, session: Option<ProcessId>, scan: u64) -> Self {
         Self {
             number,
             id: process.id,
@@ -55,17 +58,19 @@ impl Entry {
             user_id: process.user_id,
             name: process.name.as_str().into(),
             path: process.path.as_deref().map(Into::into),
+            session,
             last_scan: scan,
         }
     }
 
-    fn still_describes(&self, process: &ProcessSample) -> bool {
+    fn still_describes(&self, process: &ProcessSample, session: Option<ProcessId>) -> bool {
         self.id == process.id
             && self.started_awake_ns == process.started_awake_ns
             && self.parent_pid == process.parent_pid
             && self.user_id == process.user_id
             && *self.name == *process.name
             && self.path.as_deref() == process.path.as_deref()
+            && self.session == session
     }
 }
 
@@ -101,7 +106,11 @@ impl IdentityTable {
     }
 
     /// Packs one scan's processes, in the same order. If it fails, the table hasn't changed.
-    pub fn pack(&mut self, processes: &[ProcessSample]) -> Result<Vec<Record>, RecordError> {
+    pub fn pack(
+        &mut self,
+        processes: &[ProcessSample],
+        sessions: &SessionRoots,
+    ) -> Result<Vec<Record>, RecordError> {
         let mut records = Vec::with_capacity(processes.len());
         let mut current = HashMap::with_capacity(processes.len());
         let mut added = Vec::new();
@@ -109,13 +118,14 @@ impl IdentityTable {
         let scan = self.newest_scan + 1;
 
         for process in processes {
+            let session = sessions.get(&process.id).copied();
             let number = match self.current_entry(process.id) {
-                Some(entry) if entry.still_describes(process) => entry.number,
+                Some(entry) if entry.still_describes(process, session) => entry.number,
                 _ => {
                     last_number = last_number
                         .checked_add(1)
                         .ok_or(RecordError::OutOfEntryNumbers)?;
-                    added.push(Entry::new(last_number, process, scan));
+                    added.push(Entry::new(last_number, process, session, scan));
                     last_number
                 }
             };
@@ -197,10 +207,23 @@ impl IdentityTable {
             .collect()
     }
 
+    /// The session each of these records had when it was packed.
+    pub fn sessions<'a>(
+        &self,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Result<SessionRoots, RecordError> {
+        let mut sessions = SessionRoots::new();
+        for record in records {
+            let entry = self.entry_of(record)?;
+            if let Some(root) = entry.session {
+                sessions.insert(entry.id, root);
+            }
+        }
+        Ok(sessions)
+    }
+
     fn unpack_one(&self, record: &Record) -> Result<ProcessSample, RecordError> {
-        let entry = self
-            .entry(record.entry)
-            .ok_or(RecordError::UnknownEntry(record.entry))?;
+        let entry = self.entry_of(record)?;
         Ok(ProcessSample {
             id: entry.id,
             started_awake_ns: entry.started_awake_ns,
@@ -213,6 +236,11 @@ impl IdentityTable {
             cpu_ns: unpack_reading(record.cpu_ns, record.cpu_source)?,
             children_cpu_ns: unpack_reading(record.children_cpu_ns, record.children_cpu_source)?,
         })
+    }
+
+    fn entry_of(&self, record: &Record) -> Result<&Entry, RecordError> {
+        let unknown = RecordError::UnknownEntry(record.entry);
+        self.entry(record.entry).ok_or(unknown)
     }
 
     fn current_entry(&self, id: ProcessId) -> Option<&Entry> {
@@ -308,6 +336,14 @@ mod tests {
         })
     }
 
+    /// Without any sessions.
+    fn pack(
+        table: &mut IdentityTable,
+        processes: &[ProcessSample],
+    ) -> Result<Vec<Record>, RecordError> {
+        table.pack(processes, &SessionRoots::new())
+    }
+
     fn table() -> IdentityTable {
         IdentityTable::new(HeapSize::new(|bytes| bytes))
     }
@@ -353,13 +389,13 @@ mod tests {
         let processes = [process(90), zombie, process(80)];
 
         let mut table = table();
-        let first = table.pack(&processes).unwrap();
+        let first = pack(&mut table, &processes).unwrap();
         assert_eq!(table.unpack(&first).unwrap(), processes);
 
         // The next scan lists them in another order.
         let [a, b, c] = processes.clone();
         let reordered = [c, a, b];
-        let second = table.pack(&reordered).unwrap();
+        let second = pack(&mut table, &reordered).unwrap();
         assert_eq!(table.unpack(&second).unwrap(), reordered);
         assert_eq!(table.unpack(&first).unwrap(), processes);
         assert_eq!(table.entries.len(), 3);
@@ -379,7 +415,7 @@ mod tests {
             sample.footprint = kinds[turn];
             sample.cpu_ns = kinds[(turn + 1) % 3];
             sample.children_cpu_ns = kinds[(turn + 2) % 3];
-            let records = table.pack(std::slice::from_ref(&sample)).unwrap();
+            let records = pack(&mut table, std::slice::from_ref(&sample)).unwrap();
             assert_eq!(table.unpack(&records).unwrap(), [sample]);
         }
     }
@@ -401,8 +437,8 @@ mod tests {
             new.children_cpu_ns = reading(3 * SECOND);
 
             let mut table = table();
-            let old_records = table.pack(std::slice::from_ref(&old)).unwrap();
-            let new_records = table.pack(std::slice::from_ref(&new)).unwrap();
+            let old_records = pack(&mut table, std::slice::from_ref(&old)).unwrap();
+            let new_records = pack(&mut table, std::slice::from_ref(&new)).unwrap();
             assert_eq!(table.entries.len(), 2);
 
             let before = scan(100, table.unpack(&old_records).unwrap());
@@ -429,8 +465,8 @@ mod tests {
         reused.id.started_at_us += 91_000_000;
 
         let mut table = table();
-        let old_records = table.pack(std::slice::from_ref(&old)).unwrap();
-        let new_records = table.pack(std::slice::from_ref(&reused)).unwrap();
+        let old_records = pack(&mut table, std::slice::from_ref(&old)).unwrap();
+        let new_records = pack(&mut table, std::slice::from_ref(&reused)).unwrap();
         assert_ne!(old_records[0].entry, new_records[0].entry);
         assert_eq!(table.unpack(&old_records).unwrap(), [old]);
         assert_eq!(table.unpack(&new_records).unwrap(), [reused]);
@@ -439,8 +475,8 @@ mod tests {
     #[test]
     fn lookup_map_only_holds_the_newest_scan() {
         let mut table = table();
-        let exited = table.pack(&[process(50), process(60)]).unwrap();
-        table.pack(&[process(60), process(70)]).unwrap();
+        let exited = pack(&mut table, &[process(50), process(60)]).unwrap();
+        pack(&mut table, &[process(60), process(70)]).unwrap();
 
         let mut current: Vec<_> = table.current.keys().map(|id| id.pid).collect();
         current.sort();
@@ -453,12 +489,15 @@ mod tests {
     fn running_out_of_numbers_changes_nothing() {
         let mut table = table();
         table.last_number = u32::MAX - 2;
-        let records = table.pack(&[process(50)]).unwrap();
+        let records = pack(&mut table, &[process(50)]).unwrap();
         let before = table.clone();
 
         // There's a number left for the first new process, but not for the second.
         let too_many = [process(50), process(60), process(70)];
-        assert_eq!(table.pack(&too_many), Err(RecordError::OutOfEntryNumbers));
+        assert_eq!(
+            pack(&mut table, &too_many),
+            Err(RecordError::OutOfEntryNumbers)
+        );
         assert_eq!(table.entries, before.entries);
         assert_eq!(table.last_number, before.last_number);
         assert_eq!(table.current, before.current);
@@ -467,7 +506,7 @@ mod tests {
         assert_eq!(table.unpack(&records).unwrap(), [process(50)]);
 
         // The failed scan didn't use up the last number.
-        let last = table.pack(&[process(50), process(60)]).unwrap();
+        let last = pack(&mut table, &[process(50), process(60)]).unwrap();
         assert_eq!(last[1].entry, u32::MAX);
         assert_eq!(table.unpack(&last).unwrap(), [process(50), process(60)]);
     }
@@ -475,7 +514,7 @@ mod tests {
     #[test]
     fn a_bad_record_is_an_error() {
         let mut table = table();
-        let good = table.pack(&[process(50)]).unwrap()[0];
+        let good = pack(&mut table, &[process(50)]).unwrap()[0];
 
         for entry in [0, 2] {
             let bad = Record { entry, ..good };

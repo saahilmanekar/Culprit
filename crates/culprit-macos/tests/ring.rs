@@ -55,14 +55,14 @@ fn watch_change(
 
     let mut history = History::new(allocated_size);
     history.add_scan(before.clone()).unwrap();
-    let usage = history.add_scan(after.clone()).unwrap().unwrap();
+    let usage = history.add_scan(after.clone()).unwrap().usage.unwrap();
     // It's still the same process, so its CPU carries on.
     assert!(usage.average_cores[&old.id].is_some());
 
-    let stored: Vec<_> = history.ring().scans().map(|scan| scan.unwrap().0).collect();
+    let stored: Vec<_> = history.ring().scans().map(|s| s.unwrap().scan).collect();
     // This also compares the order of the processes.
     assert_eq!(stored, [before, after]);
-    let replayed: Vec<_> = history.ring().replay().map(|r| r.unwrap().1).collect();
+    let replayed: Vec<_> = history.ring().replay().map(|r| r.unwrap().usage).collect();
     assert_eq!(replayed, [usage]);
     (old, new)
 }

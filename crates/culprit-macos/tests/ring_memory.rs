@@ -7,6 +7,7 @@
 use culprit_core::clock::Timestamp;
 use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
 use culprit_core::ring::Ring;
+use culprit_core::sessions::{SessionRoots, Sessions};
 use culprit_core::system::{CoreTicks, SystemSample};
 use culprit_macos::allocation::allocated_size;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -118,11 +119,13 @@ fn fill(name: &str, count: u64, new: u64, scans: u64, path: &str) {
             processes: (first..first + count).map(|n| process(n, path)).collect(),
             exited_during: vec![process(first, path).id; 3],
         };
+        let root = process(77_777, path).id;
+        let sessions: SessionRoots = scan.processes.iter().map(|p| (p.id, root)).collect();
         let before = ALLOCATED.get();
         PEAK.set(before);
-        ring.add_scan(&scan).unwrap();
+        ring.add_scan(&scan, &sessions).unwrap();
         most_extra = most_extra.max(PEAK.get() - before);
-        drop(scan);
+        drop((scan, sessions));
 
         // The ring's own fields aren't allocated here, so leave them out.
         let counted = ring.retained_bytes() - size_of::<Ring>();
@@ -169,4 +172,31 @@ fn stays_within_16_mb_of_real_memory() {
     fill("1,500, 25 new a second", 1_500, 50, 320, normal);
     fill("4,000, all replaced every scan", 4_000, 4_000, 40, normal);
     fill("4,000, all replaced, long paths", 4_000, 4_000, 20, &long);
+}
+
+#[test]
+fn session_memory_is_counted_right() {
+    let start = ALLOCATED.get();
+    let mut sessions = Sessions::new();
+    // Every scan replaces all the processes, and the number running goes up and down.
+    for (turn, count) in (0..).zip([600, 600, 4_000, 600, 600, 50, 600]) {
+        let first = turn * 10_000;
+        let scan = Scan {
+            time: time(100 + turn * 2),
+            took: Duration::from_millis(5),
+            core_count: NonZeroU32::new(10).unwrap(),
+            processes: (first..first + count)
+                .map(|n| process(n, "/usr/local/bin/claude"))
+                .collect(),
+            exited_during: Vec::new(),
+        };
+        sessions = sessions.advance(&scan).0;
+        drop(scan);
+        let counted = sessions.retained_bytes(allocated_size) - size_of::<Sessions>();
+        let real = ALLOCATED.get() - start;
+        assert!(
+            counted.abs_diff(real) <= 100 + real / 200,
+            "after {count} processes: counted {counted} bytes, really {real}"
+        );
+    }
 }

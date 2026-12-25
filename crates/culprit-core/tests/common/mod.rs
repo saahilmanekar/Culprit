@@ -207,7 +207,11 @@ impl World {
                 parent_pid,
                 user_id: 501,
                 name: String::new(),
-                path: None,
+                // Some of them are agents, wherever they are in the family.
+                path: process.zombie_for.is_none().then(|| match pid % 7 {
+                    3 => "/usr/local/bin/claude".to_string(),
+                    _ => "/bin/zsh".to_string(),
+                }),
                 zombie: process.zombie_for.is_some(),
                 footprint: None,
                 cpu_ns: reading(process.own_ns),
