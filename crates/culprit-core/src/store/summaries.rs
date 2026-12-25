@@ -1,3 +1,4 @@
+use super::limits::{Remover, set_foreign_keys};
 use super::{Store, StoreError};
 use crate::clock::{Gap, Timestamp};
 use crate::groups::{AppId, Group};
@@ -32,20 +33,24 @@ fn source_bit(source: Source) -> i64 {
 }
 
 /// Where summaries of one length are kept.
-#[derive(Clone, Copy)]
-struct Tables {
-    summaries: &'static str,
-    rows: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Tables {
+    pub summaries: &'static str,
+    pub rows: &'static str,
 }
 
-const WINDOWS: Tables = Tables {
+pub(super) const WINDOWS: Tables = Tables {
     summaries: "windows",
     rows: "window_rows",
 };
-const MINUTES: Tables = Tables {
+pub(super) const MINUTES: Tables = Tables {
     summaries: "minutes",
     rows: "minute_rows",
 };
+
+/// The most that fits in one save. SQLite's extra files grow with it.
+const MOST_WINDOWS: usize = 12;
+const MOST_MINUTES: usize = 2;
 
 /// Who used something, in a summary that was read back.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -85,8 +90,16 @@ pub(super) fn create_tables(db: &Connection) -> rusqlite::Result<()> {
 impl Store {
     /// Saves finished windows and minutes. Either all of it is saved or none of it.
     ///
-    /// Ones that are already there are skipped, so it's safe to try again after an error.
+    /// Ones that are already there are skipped, so it's safe to try again after an error. The
+    /// others have to be newer than everything in their table, and take the place of the oldest
+    /// ones once it's full.
     pub fn save(&mut self, windows: &[Summary], minutes: &[Summary]) -> Result<(), StoreError> {
+        if windows.len() > MOST_WINDOWS || minutes.len() > MOST_MINUTES {
+            return Err(StoreError::NotSavable("it's too much for one save"));
+        }
+        // A cleanup turns them off.
+        set_foreign_keys(&self.db, true)?;
+        self.check_extra_files(self.limits.extra)?;
         // Dropping it without a commit undoes everything.
         let db = self
             .db
@@ -95,6 +108,11 @@ impl Store {
             db: &db,
             known: &self.app_folders,
             new: HashMap::new(),
+            remover: Remover {
+                db: &db,
+                limits: self.limits,
+                removed: 0,
+            },
         };
         for (summaries, tables) in [(windows, WINDOWS), (minutes, MINUTES)] {
             for summary in summaries {
@@ -153,6 +171,7 @@ struct Saving<'a> {
     known: &'a HashMap<AppId, i64>,
     /// Only counts once the save is finished.
     new: HashMap<AppId, i64>,
+    remover: Remover<'a>,
 }
 
 impl Saving<'_> {
@@ -162,14 +181,16 @@ impl Saving<'_> {
         let Some(boot_id) = boot_id.and_then(SafeName::new) else {
             return Err(StoreError::NotSavable("it isn't from one known boot"));
         };
-        let boot = self.boot(&boot_id)?;
-
         let mut columns = summary_columns(summary)?;
-        columns.add("boot", boot);
-        let repeated = "ON CONFLICT (boot, start_awake_ns) DO NOTHING";
-        if columns.insert(self.db, tables.summaries, repeated)? == 0 {
-            return self.check_same(summary, boot, tables);
+        let boot = self.boot(&boot_id)?;
+        if self.is_saved(summary, boot, tables)? {
+            return Ok(());
         }
+        self.check_newer(summary, boot, tables)?;
+
+        columns.add("id", self.remover.make_room(tables)?);
+        columns.add("boot", boot);
+        columns.insert(self.db, tables.summaries)?;
         let id = self.db.last_insert_rowid();
 
         for (group, workload) in &summary.workloads {
@@ -190,8 +211,8 @@ impl Saving<'_> {
         Ok(())
     }
 
-    /// The summary that's already there has to be this one.
-    fn check_same(&self, summary: &Summary, boot: i64, tables: Tables) -> Result<(), StoreError> {
+    /// If there's already one that starts at the same time, it has to be this one.
+    fn is_saved(&self, summary: &Summary, boot: i64, tables: Tables) -> Result<bool, StoreError> {
         let sql = format!(
             "SELECT end_awake_ns = ? AND steps = ? FROM {} WHERE boot = ? AND start_awake_ns = ?",
             tables.summaries
@@ -199,12 +220,33 @@ impl Saving<'_> {
         let times = [&summary.end, &summary.start].map(|time| whole(time.awake_ns));
         let [end, start] = times;
         let values = params![end?, summary.steps, boot, start?];
-        if self.db.query_row(&sql, values, |row| row.get(0))? {
-            Ok(())
-        } else {
-            Err(StoreError::NotSavable(
+        let same = self.db.query_row(&sql, values, |row| row.get(0));
+        match same.optional()? {
+            Some(false) => Err(StoreError::NotSavable(
                 "another one starts at the same time",
-            ))
+            )),
+            found => Ok(found.is_some()),
+        }
+    }
+
+    /// Newer boots have higher numbers. The newest summary always stays, and its boot with it,
+    /// so a new boot can't get a number that's too low.
+    ///
+    /// Once a boot is gone, a late summary from it would look new. That can't happen while
+    /// unsaved summaries are only kept in memory, because those don't outlive their boot.
+    fn check_newer(&self, summary: &Summary, boot: i64, tables: Tables) -> Result<(), StoreError> {
+        let newest = format!(
+            "SELECT boot, end_awake_ns FROM {} ORDER BY boot DESC, start_awake_ns DESC LIMIT 1",
+            tables.summaries
+        );
+        let newest = self
+            .db
+            .query_row(&newest, [], |row| Ok((row.get(0)?, row.get(1)?)));
+        match newest.optional()? {
+            Some(newest) if (boot, whole(summary.start.awake_ns)?) < newest => {
+                Err(StoreError::Stale)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -218,8 +260,7 @@ impl Saving<'_> {
         let mut columns = workload_columns(workload)?;
         columns.add("summary", summary);
         columns.add("workload", who);
-        columns.insert(self.db, tables.rows, "")?;
-        Ok(())
+        columns.insert(self.db, tables.rows)
     }
 
     fn boot(&self, boot_id: &SafeName) -> Result<i64, StoreError> {
@@ -398,13 +439,14 @@ impl Columns {
         self.add(&format!("{prefix}_sources"), bits);
     }
 
-    /// Returns how many rows were added. Columns that aren't mentioned are NULL.
-    fn insert(self, db: &Connection, table: &str, ending: &str) -> Result<usize, StoreError> {
+    /// Columns that aren't mentioned are NULL.
+    fn insert(self, db: &Connection, table: &str) -> Result<(), StoreError> {
         let (names, values): (Vec<_>, Vec<_>) = self.0.into_iter().unzip();
         let places = vec!["?"; names.len()].join(", ");
         let names = names.join(", ");
-        let sql = format!("INSERT INTO {table} ({names}) VALUES ({places}) {ending}");
-        Ok(db.execute(&sql, params_from_iter(values))?)
+        let sql = format!("INSERT INTO {table} ({names}) VALUES ({places})");
+        db.execute(&sql, params_from_iter(values))?;
+        Ok(())
     }
 }
 
@@ -812,16 +854,17 @@ fn damaged(what: &str) -> StoreError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agents::agent_of;
     use crate::process::ProcessSample;
     use crate::sessions::Session;
+    use crate::store::limits::Limits;
     use crate::store::tests::Place;
     use rusqlite::types::Value::{Integer, Null, Real, Text};
     use std::fs;
 
-    fn time(awake_ns: u64, boot: &str) -> Timestamp {
+    pub(in crate::store) fn time(awake_ns: u64, boot: &str) -> Timestamp {
         Timestamp {
             awake_ns,
             total_ns: awake_ns + 7,
@@ -852,7 +895,7 @@ mod tests {
     }
 
     /// With one row for each group.
-    fn with(start: u64, boot: &str, groups: &[Group]) -> Summary {
+    pub(in crate::store) fn with(start: u64, boot: &str, groups: &[Group]) -> Summary {
         let rows = (1..).zip(groups);
         Summary {
             workloads: rows.map(|(n, g)| (g.clone(), workload(100 * n))).collect(),
@@ -916,7 +959,7 @@ mod tests {
         }
     }
 
-    fn id(pid: i32, started_at_us: u64) -> ProcessId {
+    pub(in crate::store) fn id(pid: i32, started_at_us: u64) -> ProcessId {
         ProcessId { pid, started_at_us }
     }
 
@@ -937,11 +980,11 @@ mod tests {
         Group::Session(Session { root, agent })
     }
 
-    fn app(bundle_id: &str) -> Group {
+    pub(in crate::store) fn app(bundle_id: &str) -> Group {
         Group::App(AppId::Bundle(bundle_id.into()))
     }
 
-    fn folder(path: &str) -> Group {
+    pub(in crate::store) fn folder(path: &str) -> Group {
         Group::App(AppId::Folder(path.into()))
     }
 
@@ -964,12 +1007,12 @@ mod tests {
         only.collect()
     }
 
-    fn count(store: &Store, table: &str) -> i64 {
+    pub(in crate::store) fn count(store: &Store, table: &str) -> i64 {
         let sql = format!("SELECT count(*) FROM {table}");
         store.db.query_row(&sql, [], |row| row.get(0)).unwrap()
     }
 
-    fn counts(store: &Store) -> [i64; 6] {
+    pub(in crate::store) fn counts(store: &Store) -> [i64; 6] {
         [
             "boots",
             "workloads",
@@ -1190,7 +1233,10 @@ mod tests {
     #[test]
     fn reads_back_what_was_saved() {
         let place = Place::new("read");
-        let mut store = place.open().unwrap();
+        let mut store = place.open_with(Limits {
+            windows: 6,
+            ..Limits::REAL
+        });
         let mut saved = vec![full(), empty(2_000, "boot")];
         // A clock that's set wrong can be before 1970.
         saved[1].end.wall = SystemTime::UNIX_EPOCH - Duration::from_nanos(5);
@@ -1214,9 +1260,15 @@ mod tests {
         {
             summary.mac.worst_pressure = Some(pressure);
         }
-        // Saved out of order, to be sure that reading sorts them.
-        store.save(&saved[3..], &saved[..1]).unwrap();
-        store.save(&saved[..3], &[]).unwrap();
+        // The last ones take the places of these, so the ids are out of order. That shows if
+        // reading sorts them.
+        let older = [0, 10, 20].map(|start| empty(start, "boot"));
+        store.save(&older, &[]).unwrap();
+        store.save(&saved[..3], &saved[..1]).unwrap();
+        store.save(&saved[3..], &[]).unwrap();
+        let first = "SELECT start_awake_ns FROM windows WHERE id = 1";
+        let first: i64 = store.db.query_row(first, [], |row| row.get(0)).unwrap();
+        assert_eq!(first, 3_100);
         store.close().unwrap();
 
         let store = place.open().unwrap();
@@ -1241,7 +1293,8 @@ mod tests {
         idle.workloads.insert(Group::System, Workload::default());
         store.save(&[idle.clone()], &[]).unwrap();
         // Measured this time, and it really was zero.
-        idle.start.awake_ns = 21;
+        idle.start = time(30, "boot");
+        idle.end = time(40, "boot");
         idle.mac.cpu_measured_ns = 5;
         idle.mac.memory_measured_ns = 5;
         let row = idle.workloads.get_mut(&Group::System).unwrap();
@@ -1277,9 +1330,6 @@ mod tests {
             // The PID was reused.
             ("this boot", Group::Single(id(50, 10))),
             ("this boot", Group::Single(id(51, 9))),
-            // The same numbers after a restart.
-            ("next boot", Group::Single(root)),
-            ("next boot", session(root, "claude")),
             ("this boot", session(root, "claude")),
             ("this boot", session(root, "codex")),
             ("this boot", session(id(50, 10), "claude")),
@@ -1288,17 +1338,23 @@ mod tests {
             ("this boot", folder("/Users/me/one/Thing.app")),
             ("this boot", folder("/Users/me/two/Thing.app")),
             ("this boot", Group::System),
+            // The same numbers after a restart.
+            ("next boot", Group::Single(root)),
+            ("next boot", session(root, "claude")),
         ];
         let windows: Vec<_> = (0..)
             .step_by(10)
             .zip(&all)
             .map(|(start, (boot, group))| with(start, boot, std::slice::from_ref(group)))
             .collect();
-        store.save(&windows, &[]).unwrap();
+        for window in windows {
+            store.save(&[window], &[]).unwrap();
+        }
         assert_eq!(count(&store, "workloads"), all.len() as i64);
 
-        // The same ones again, now all together.
-        let groups: Vec<_> = all[8..].iter().map(|(_, group)| group.clone()).collect();
+        // The ones from the first boot again, now all together. Windows of the next boot are
+        // already there, but no minutes are, so this isn't too late.
+        let groups: Vec<_> = all[..11].iter().map(|(_, group)| group.clone()).collect();
         store.save(&[], &[with(0, "this boot", &groups)]).unwrap();
         assert_eq!(count(&store, "workloads"), all.len() as i64);
         assert_eq!(count(&store, "minute_rows"), groups.len() as i64);
@@ -1384,12 +1440,16 @@ mod tests {
         window.workloads.remove(&folder("/Users/SecretClient"));
         store.save(&[window.clone()], &[window.clone()]).unwrap();
         // A failed save leaves its rows out of the files too.
-        window.start = time(5, "boot");
+        window.start = time(10, "boot");
+        window.end = time(20, "boot");
         window
             .workloads
             .insert(folder("/x/SecretClient/Other.app"), Workload::default());
-        window.longest_step_ns = u64::MAX;
-        store.save(&[window], &[]).unwrap_err();
+        let mut too_big = Workload::default();
+        too_big.found_cpu.set_aside_ns = u64::MAX;
+        window.unmeasured = Some(too_big);
+        let error = store.save(&[window], &[]).unwrap_err();
+        assert!(matches!(error, StoreError::NotSavable(_)), "{error:?}");
         let bad_boot = empty(20, "/SecretClient");
         store.save(&[bad_boot], &[]).unwrap_err();
 
@@ -1434,6 +1494,10 @@ mod tests {
             .save(&[with(0, "next boot", &groups[..1])], &[])
             .unwrap();
         assert_eq!(counts(&store), [2, 2, 3, 5, 1, 2]);
+
+        // `save` looks for repeats itself, but the database wouldn't take one either.
+        let repeat = "UPDATE windows SET start_awake_ns = 0 WHERE start_awake_ns = 10";
+        assert!(store.db.execute(repeat, []).is_err());
 
         // This one isn't the same window, so it can't be skipped.
         for (end, steps) in [(15, 5), (5, 5), (10, 6), (10, 4)] {

@@ -1,8 +1,10 @@
+mod limits;
 mod summaries;
 
 pub use summaries::{SavedKind, SavedWorkload};
 
 use crate::groups::AppId;
+use limits::Limits;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, FileType, OpenOptions};
@@ -29,6 +31,8 @@ const MARK_AT: usize = 68;
 #[derive(Debug)]
 pub struct Store {
     db: Connection,
+    path: PathBuf,
+    limits: Limits,
     /// The numbers of apps without a bundle ID. Their paths aren't saved, so this is the only
     /// thing that tells two with the same name apart.
     app_folders: HashMap<AppId, i64>,
@@ -53,6 +57,11 @@ pub enum StoreError {
     Damaged(String),
     /// Something in a summary can't be stored as it is.
     NotSavable(&'static str),
+    /// Not newer than what's already saved, so it could push out something newer.
+    Stale,
+    /// Too much is waiting in SQLite's extra files, probably because another program keeps
+    /// reading. Saving works again once it stops.
+    Full,
     Sqlite(rusqlite::Error),
     Io(io::Error),
 }
@@ -84,6 +93,10 @@ impl Store {
     ///
     /// Only one program at a time may do this, so the daemon has to take its lock first.
     pub fn open(path: &Path, user_id: u32) -> Result<Self, StoreError> {
+        Self::open_with(path, user_id, Limits::REAL)
+    }
+
+    fn open_with(path: &Path, user_id: u32, limits: Limits) -> Result<Self, StoreError> {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         };
@@ -95,11 +108,13 @@ impl Store {
         // Links above our own folder are fine, but SQLite is told to refuse any.
         let path = folder.canonicalize()?.join(name);
         if !exists(&path)? {
-            create(&path)?;
+            create(&path, limits)?;
         }
         check(&path, user_id)?;
         Ok(Self {
-            db: connect(&path)?,
+            db: connect(&path, limits)?,
+            path,
+            limits,
             app_folders: HashMap::new(),
         })
     }
@@ -115,7 +130,7 @@ impl Store {
 ///
 /// If this gets interrupted, the next try picks a new name. The tiny file that's left behind
 /// stays, because we don't delete files without knowing what they are.
-fn create(path: &Path) -> Result<(), StoreError> {
+fn create(path: &Path, limits: Limits) -> Result<(), StoreError> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let leftover = with_suffix(path, suffix);
         if exists(&leftover)? {
@@ -138,7 +153,7 @@ fn create(path: &Path) -> Result<(), StoreError> {
             Err(error) => return Err(error.into()),
         }
     };
-    let db = connect(&new)?;
+    let db = connect(&new, limits)?;
     db.pragma_update(None, "application_id", MARK)?;
     db.pragma_update(None, "user_version", FORMAT)?;
     summaries::create_tables(&db)?;
@@ -195,7 +210,7 @@ fn check(path: &Path, user_id: u32) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn connect(path: &Path) -> Result<Connection, StoreError> {
+fn connect(path: &Path, limits: Limits) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -214,6 +229,10 @@ fn connect(path: &Path) -> Result<Connection, StoreError> {
     db.pragma_update(None, "checkpoint_fullfsync", true)?;
     // In KiB. How big the page cache should get, not a limit on all the memory SQLite uses.
     db.pragma_update(None, "cache_size", -2000)?;
+    // Otherwise SQLite can make more files, which wouldn't count towards the limits.
+    db.pragma_update(None, "temp_store", "memory")?;
+    limits::set_foreign_keys(&db, true)?;
+    limits::limit_file(&db, limits.allocated)?;
     Ok(db)
 }
 
@@ -309,6 +328,10 @@ mod tests {
 
         pub(super) fn open(&self) -> Result<Store, StoreError> {
             Store::open(&self.path(), self.user_id())
+        }
+
+        pub(super) fn open_with(&self, limits: Limits) -> Store {
+            Store::open_with(&self.path(), self.user_id(), limits).unwrap()
         }
 
         /// Puts a file there that only we can open, like the ones we make ourselves.
@@ -599,7 +622,7 @@ mod tests {
                 fs::remove_file(place.path()).unwrap();
                 symlink(&target, place.path()).unwrap();
             }
-            let error = create(&path).unwrap_err();
+            let error = create(&path, Limits::REAL).unwrap_err();
             assert!(
                 matches!(&error, StoreError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists),
                 "{error:?}"
@@ -625,6 +648,11 @@ mod tests {
             assert_eq!(number("synchronous"), 1);
             assert_eq!(number("checkpoint_fullfsync"), 1);
             assert_eq!(number("cache_size"), -2000);
+            // In memory.
+            assert_eq!(number("temp_store"), 2);
+            assert_eq!(number("foreign_keys"), 1);
+            // 180 MB, in pages of 4 KiB.
+            assert_eq!(number("max_page_count"), 43_945);
             assert_eq!(number("application_id"), i64::from(MARK));
             assert_eq!(number("user_version"), i64::from(FORMAT));
         }
