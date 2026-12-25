@@ -7,6 +7,7 @@ use common::Helper;
 use culprit_core::history::History;
 use culprit_core::process::{ProcessSample, Scan};
 use culprit_macos::allocation::allocated_size;
+use culprit_macos::apps::bundle_id;
 use culprit_macos::process::scan;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -53,16 +54,16 @@ fn watch_change(
     let (old, new) = (find(&before, pid).clone(), find(&after, pid).clone());
     assert_eq!(old.id, new.id);
 
-    let mut history = History::new(allocated_size);
+    let mut history = History::new(allocated_size, bundle_id);
     history.add_scan(before.clone()).unwrap();
-    let usage = history.add_scan(after.clone()).unwrap().unwrap();
+    let usage = history.add_scan(after.clone()).unwrap().usage.unwrap();
     // It's still the same process, so its CPU carries on.
     assert!(usage.average_cores[&old.id].is_some());
 
-    let stored: Vec<_> = history.ring().scans().map(|scan| scan.unwrap().0).collect();
+    let stored: Vec<_> = history.ring().scans().map(|s| s.unwrap().scan).collect();
     // This also compares the order of the processes.
     assert_eq!(stored, [before, after]);
-    let replayed: Vec<_> = history.ring().replay().map(|r| r.unwrap().1).collect();
+    let replayed: Vec<_> = history.ring().replay().map(|r| r.unwrap().usage).collect();
     assert_eq!(replayed, [usage]);
     (old, new)
 }

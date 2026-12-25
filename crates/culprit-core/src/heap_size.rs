@@ -24,6 +24,12 @@ impl HeapSize {
         self.list::<u8>(text.len())
     }
 
+    /// Text in an `Arc<str>`, which has two counters in front of it.
+    pub fn shared_text(self, text: &str) -> usize {
+        let bytes = 2 * size_of::<usize>() + text.len();
+        self.list::<u8>(bytes.next_multiple_of(align_of::<usize>()))
+    }
+
     /// A `HashMap` with room for this many items. Rust doesn't tell us how much memory one
     /// uses, so this follows how it's built: a power of two slots, at most 7/8 of them used,
     /// and an extra byte for each slot plus up to 16 at the end.

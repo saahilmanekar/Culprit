@@ -1,5 +1,6 @@
 use crate::child_cpu::ChildCpu;
 use crate::clock::{Gap, Timestamp, gap};
+use crate::groups::ProcessGroups;
 use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, Scan};
 use crate::records::{IdentityTable, Record};
@@ -66,6 +67,15 @@ struct Block {
     missed_after: Missed,
 }
 
+/// A scan as the ring gives it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredScan {
+    pub scan: Scan,
+    /// As they were worked out when the scan was stored, never again from the scan itself.
+    pub groups: ProcessGroups,
+    pub missed_after: Missed,
+}
+
 /// The scans missing between two that are next to each other in the ring.
 ///
 /// It's always the same size, so noting a missed scan never pushes out older ones.
@@ -99,6 +109,20 @@ pub struct MissedTime {
 impl Missed {
     pub fn is_none(&self) -> bool {
         self.failed == 0 && self.skipped == 0 && self.too_big == 0
+    }
+
+    /// Adds what was missed after this.
+    pub(crate) fn add_later(&mut self, later: Self) {
+        self.failed += later.failed;
+        self.skipped += later.skipped;
+        self.too_big += later.too_big;
+        self.times = match (self.times, later.times) {
+            (Some(earlier), Some(later)) => Some(MissedTimes {
+                first: earlier.first,
+                last: later.last,
+            }),
+            (earlier, later) => earlier.or(later),
+        };
     }
 
     fn note_time(&mut self, time: &Timestamp) {
@@ -144,10 +168,10 @@ impl Ring {
         }
     }
 
-    /// Stores a scan, dropping the oldest ones if there's no room.
+    /// Stores a scan and the groups in it, dropping the oldest ones if there's no room.
     ///
     /// A scan that's turned away is counted as missed, and doesn't push anything out.
-    pub fn add_scan(&mut self, scan: &Scan) -> Result<(), RingError> {
+    pub fn add_scan(&mut self, scan: &Scan, groups: &ProcessGroups) -> Result<(), RingError> {
         // Everything that can go wrong is checked before anything is dropped.
         if self
             .last_scan()
@@ -158,13 +182,13 @@ impl Ring {
             return Err(RingError::WrongTime);
         }
         let contents_bytes = self.contents_of(scan);
-        if self.bytes_alone(scan, contents_bytes) > self.retained_limit {
+        if self.bytes_alone(scan, groups, contents_bytes) > self.retained_limit {
             let missed = self.newest_gap();
             missed.too_big += 1;
             missed.note_time(&scan.time);
             return Err(RingError::TooBig);
         }
-        let records = match self.table.pack(&scan.processes) {
+        let records = match self.table.pack(&scan.processes, groups) {
             Ok(records) => records,
             Err(error) => {
                 self.add_failed(Some(&scan.time));
@@ -223,17 +247,21 @@ impl Ring {
         Ok(())
     }
 
-    /// Every scan, oldest first, with the ones missed right after it. They're rebuilt one at a
-    /// time, because all of them together would take far more memory than the ring.
-    pub fn scans(&self) -> impl Iterator<Item = Result<(Scan, Missed), RecordError>> {
-        self.blocks
-            .iter()
-            .map(|block| Ok((rebuild(block, &self.table)?, block.missed_after)))
+    /// Every scan, oldest first. They're rebuilt one at a time, because all of them together
+    /// would take far more memory than the ring.
+    pub fn scans(&self) -> impl Iterator<Item = Result<StoredScan, RecordError>> {
+        self.blocks.iter().map(|block| {
+            Ok(StoredScan {
+                scan: rebuild(block, &self.table)?,
+                groups: self.table.groups(block.pieces.iter().flatten())?,
+                missed_after: block.missed_after,
+            })
+        })
     }
 
     /// Works out CPU use again from the scans in the ring. It's exact, unless the ring lost
     /// track of what to start from.
-    pub fn replay(&self) -> Replay<impl Iterator<Item = Result<(Scan, Missed), RecordError>>> {
+    pub fn replay(&self) -> Replay<impl Iterator<Item = Result<StoredScan, RecordError>>> {
         match &self.opening {
             Some(opening) => Replay::exact(opening.clone(), self.scans()),
             None => Replay::cold(self.scans()),
@@ -378,12 +406,18 @@ impl Ring {
     }
 
     /// How much the ring would keep if this scan was all it held.
-    fn bytes_alone(&self, scan: &Scan, contents_bytes: usize) -> usize {
+    fn bytes_alone(&self, scan: &Scan, groups: &ProcessGroups, contents_bytes: usize) -> usize {
         size_of::<Self>()
             + self.heap_size.list::<Block>(1)
             + contents_bytes
-            + IdentityTable::bytes_for(self.heap_size, &scan.processes)
+            + IdentityTable::bytes_for(self.heap_size, &scan.processes, groups)
             + ChildCpu::bytes_for(self.heap_size, scan)
+    }
+
+    /// Makes the next scan with a new process fail.
+    #[cfg(test)]
+    pub(crate) fn use_up_numbers(&mut self) {
+        self.table.use_up_numbers();
     }
 
     fn opening_bytes(&self) -> usize {
@@ -422,8 +456,12 @@ fn comes_after(last: &Timestamp, next: &Timestamp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::agent_of;
+    use crate::groups::{AppId, Group};
     use crate::process::{ProcessSample, Reading, Source};
     use crate::replay::ReplayKind;
+    use crate::sessions::Session;
+    use std::sync::Arc;
 
     const SECOND: u64 = 1_000_000_000;
     const MS: u64 = 1_000_000;
@@ -478,6 +516,32 @@ mod tests {
         }
     }
 
+    fn session_of(root: ProcessId) -> Group {
+        let agent = ProcessSample {
+            path: Some("/usr/local/bin/codex".to_string()),
+            ..process(1)
+        };
+        let agent = agent_of(&agent).unwrap();
+        Group::Session(Session { root, agent })
+    }
+
+    /// Every kind of group, including a session whose root isn't running anymore.
+    fn groups_in(scan: &Scan) -> ProcessGroups {
+        let group = |id: ProcessId| match id.pid % 5 {
+            0 => session_of(process(77_777).id),
+            1 => Group::App(AppId::Bundle(format!("com.example.{}", id.pid).into())),
+            2 => Group::App(AppId::Folder(format!("/Users/me/{}.app", id.pid).into())),
+            3 => Group::System,
+            _ => Group::Single(id),
+        };
+        let ids = scan.processes.iter().map(|process| process.id);
+        ids.map(|id| (id, group(id))).collect()
+    }
+
+    fn add(ring: &mut Ring, scan: &Scan) -> Result<(), RingError> {
+        ring.add_scan(scan, &groups_in(scan))
+    }
+
     fn system_sample(seconds: u64) -> SystemSample {
         let core = CoreTicks {
             user: 1,
@@ -496,7 +560,7 @@ mod tests {
     }
 
     fn stored(ring: &Ring) -> Vec<Scan> {
-        ring.scans().map(|scan| scan.unwrap().0).collect()
+        ring.scans().map(|scan| scan.unwrap().scan).collect()
     }
 
     /// When each scan in the ring was taken, in seconds.
@@ -559,9 +623,11 @@ mod tests {
         second.core_count = NonZeroU32::new(6).unwrap();
         second.took = Duration::from_millis(250);
         for scan in [&first, &second] {
-            ring.add_scan(scan).unwrap();
+            add(&mut ring, scan).unwrap();
         }
         check(&ring);
+        let groups: Vec<_> = ring.scans().map(|s| s.unwrap().groups).collect();
+        assert_eq!(groups, [&first, &second].map(groups_in));
         assert_eq!(stored(&ring), [first, second]);
         assert_eq!(ring.covers(), Duration::from_secs(2));
     }
@@ -578,7 +644,7 @@ mod tests {
 
         let mut scan = scan(100, []);
         scan.processes = vec![unavailable, zero];
-        ring.add_scan(&scan).unwrap();
+        add(&mut ring, &scan).unwrap();
         assert_eq!(stored(&ring), [scan]);
     }
 
@@ -586,24 +652,24 @@ mod tests {
     fn scans_leave_after_ten_awake_minutes() {
         let mut ring = Ring::new(round_up);
         for seconds in [100, 102] {
-            ring.add_scan(&scan(seconds, [1, seconds])).unwrap();
+            add(&mut ring, &scan(seconds, [1, seconds])).unwrap();
         }
         // An hour asleep doesn't count.
         let mut slept = scan(700, [1]);
         slept.time.total_ns += 3_600 * SECOND;
-        ring.add_scan(&slept).unwrap();
+        add(&mut ring, &slept).unwrap();
         assert_eq!(seconds(&ring), [100, 102, 700]);
 
         let mut next = scan(701, [1]);
         next.time.total_ns += 3_600 * SECOND;
-        ring.add_scan(&next).unwrap();
+        add(&mut ring, &next).unwrap();
         assert_eq!(seconds(&ring), [102, 700, 701]);
         assert_eq!(stored(&ring)[0], scan(102, [1, 102]));
 
         // Scans from after the sleep get old at the same speed.
         next.time.awake_ns += 600 * SECOND;
         next.time.total_ns += 600 * SECOND;
-        ring.add_scan(&next).unwrap();
+        add(&mut ring, &next).unwrap();
         assert_eq!(seconds(&ring), [701, 1_301]);
         check(&ring);
     }
@@ -619,7 +685,7 @@ mod tests {
             for seconds in [99 + turn * 2, 100 + turn * 2] {
                 ring.add_system_sample(system_sample(seconds)).unwrap();
             }
-            ring.add_scan(&scan).unwrap();
+            add(&mut ring, &scan).unwrap();
             added.push_back(scan);
             check(&ring);
 
@@ -634,10 +700,10 @@ mod tests {
     #[test]
     fn an_entry_stays_while_a_newer_scan_uses_it() {
         let mut ring = Ring::new(round_up);
-        ring.add_scan(&scan(100, [1, 2])).unwrap();
-        ring.add_scan(&scan(102, [1, 3])).unwrap();
+        add(&mut ring, &scan(100, [1, 2])).unwrap();
+        add(&mut ring, &scan(102, [1, 3])).unwrap();
         // This one pushes out the first scan, and uses an entry from it.
-        ring.add_scan(&scan(701, [1])).unwrap();
+        add(&mut ring, &scan(701, [1])).unwrap();
         assert_eq!(stored(&ring), [scan(102, [1, 3]), scan(701, [1])]);
         check(&ring);
     }
@@ -646,12 +712,12 @@ mod tests {
     fn missed_scans_are_counted_in_their_own_gap() {
         let mut ring = Ring::new(round_up);
         ring.add_failed(None);
-        ring.add_scan(&scan(100, [1])).unwrap();
+        add(&mut ring, &scan(100, [1])).unwrap();
         ring.add_skipped(&time(102));
         ring.add_failed(None);
         ring.add_failed(Some(&time(106)));
-        ring.add_scan(&scan(110, [1])).unwrap();
-        ring.add_scan(&scan(112, [1])).unwrap();
+        add(&mut ring, &scan(110, [1])).unwrap();
+        add(&mut ring, &scan(112, [1])).unwrap();
         ring.add_skipped(&time(114));
 
         let before = Missed {
@@ -669,12 +735,13 @@ mod tests {
             times: missed_times(114, 114),
             ..Missed::default()
         };
-        let gaps = |ring: &Ring| -> Vec<_> { ring.scans().map(|s| s.unwrap().1).collect() };
+        let gaps =
+            |ring: &Ring| -> Vec<_> { ring.scans().map(|s| s.unwrap().missed_after).collect() };
         assert_eq!(ring.missed_before(), before);
         assert_eq!(gaps(&ring), [during, Missed::default(), after]);
 
         // The gaps on both sides of a scan leave with it.
-        ring.add_scan(&scan(701, [1])).unwrap();
+        add(&mut ring, &scan(701, [1])).unwrap();
         assert_eq!(ring.missed_before(), Missed::default());
         assert_eq!(gaps(&ring), [Missed::default(), after, Missed::default()]);
     }
@@ -682,7 +749,7 @@ mod tests {
     #[test]
     fn a_gap_that_outlasts_every_scan_is_kept() {
         let mut ring = Ring::new(round_up);
-        ring.add_scan(&scan(100, [1])).unwrap();
+        add(&mut ring, &scan(100, [1])).unwrap();
         for seconds in (102..=900).step_by(2) {
             ring.add_failed(Some(&time(seconds)));
             ring.add_system_sample(system_sample(seconds)).unwrap();
@@ -703,15 +770,14 @@ mod tests {
         let mut ring = Ring::with_limit(200_000, round_up);
         let mut now = 100;
         while ring.blocks.len() as u64 == (now - 100) / 2 {
-            ring.add_scan(&scan(now, now * 1_000..now * 1_000 + 100))
-                .unwrap();
+            add(&mut ring, &scan(now, now * 1_000..now * 1_000 + 100)).unwrap();
             now += 2;
         }
         let before = stored(&ring);
         let bytes = ring.retained_bytes();
 
         let too_big = scan(now, 0..5_000);
-        assert_eq!(ring.add_scan(&too_big), Err(RingError::TooBig));
+        assert_eq!(add(&mut ring, &too_big), Err(RingError::TooBig));
 
         let mut another_boot = scan(now + 2, [1]);
         another_boot.time.boot_id = Some("another boot".to_string());
@@ -725,12 +791,12 @@ mod tests {
             total_went_back,
             no_boot_id,
         ] {
-            assert_eq!(ring.add_scan(&bad), Err(RingError::WrongTime));
+            assert_eq!(add(&mut ring, &bad), Err(RingError::WrongTime));
         }
 
-        ring.table.use_up_numbers();
+        ring.use_up_numbers();
         let out_of_numbers = Err(RingError::Record(RecordError::OutOfEntryNumbers));
-        assert_eq!(ring.add_scan(&scan(now + 4, [1])), out_of_numbers);
+        assert_eq!(add(&mut ring, &scan(now + 4, [1])), out_of_numbers);
 
         assert_eq!(stored(&ring), before);
         assert_eq!(ring.retained_bytes(), bytes);
@@ -748,17 +814,17 @@ mod tests {
     fn a_scan_that_only_just_fits_pushes_out_the_rest() {
         let mut ring = Ring::new(round_up);
         let big = scan(200, 1_000..2_000);
-        let needed = ring.bytes_alone(&big, ring.contents_of(&big));
+        let needed = ring.bytes_alone(&big, &groups_in(&big), ring.contents_of(&big));
 
         for (limit, fits) in [(needed, true), (needed - 1, false)] {
             ring = Ring::with_limit(limit, round_up);
             for seconds in 100..110 {
                 let first = seconds * 1_000;
-                ring.add_scan(&scan(seconds, first..first + 900)).unwrap();
+                add(&mut ring, &scan(seconds, first..first + 900)).unwrap();
                 ring.add_system_sample(system_sample(seconds)).unwrap();
             }
             let before = stored(&ring);
-            assert_eq!(ring.add_scan(&big).is_ok(), fits);
+            assert_eq!(add(&mut ring, &big).is_ok(), fits);
             assert_eq!(stored(&ring), if fits { vec![big.clone()] } else { before });
             check(&ring);
         }
@@ -767,10 +833,10 @@ mod tests {
     #[test]
     fn a_missing_boot_id_is_not_a_reason_to_reject() {
         let mut ring = Ring::new(round_up);
-        ring.add_scan(&scan(100, [1])).unwrap();
+        add(&mut ring, &scan(100, [1])).unwrap();
         let mut unknown = scan(102, [1]);
         unknown.time.boot_id = None;
-        ring.add_scan(&unknown).unwrap();
+        add(&mut ring, &unknown).unwrap();
         assert_eq!(stored(&ring)[1], unknown);
     }
 
@@ -793,14 +859,14 @@ mod tests {
             ring.add_system_sample(system_sample(seconds)).unwrap();
         }
         for seconds in [100, 102, 701] {
-            ring.add_scan(&scan(seconds, [1])).unwrap();
+            add(&mut ring, &scan(seconds, [1])).unwrap();
         }
         assert_eq!(seconds(&ring), [102, 701]);
         assert!(ring.system_samples().eq([&system_sample(102)]));
 
         // They count toward the limit, and never push out the only scan.
         let mut ring = Ring::with_limit(40_000, round_up);
-        ring.add_scan(&scan(100, 0..100)).unwrap();
+        add(&mut ring, &scan(100, 0..100)).unwrap();
         for seconds in 100..400 {
             ring.add_system_sample(system_sample(seconds)).unwrap();
             check(&ring);
@@ -819,7 +885,7 @@ mod tests {
         let mut accepted = Vec::new();
         for turn in 0..300 {
             let scan = family(turn);
-            ring.add_scan(&scan).unwrap();
+            add(&mut ring, &scan).unwrap();
             accepted.push(scan);
             check(&ring);
 
@@ -835,7 +901,7 @@ mod tests {
     #[test]
     fn an_empty_ring_keeps_its_opening_state() {
         let mut ring = Ring::with_limit(40_000, round_up);
-        ring.add_scan(&scan(100, 0..100)).unwrap();
+        add(&mut ring, &scan(100, 0..100)).unwrap();
         for seconds in (102..1_000).step_by(2) {
             ring.add_system_sample(system_sample(seconds)).unwrap();
             check(&ring);
@@ -850,12 +916,12 @@ mod tests {
         let mut restarted = scan(1_002, [1]);
         restarted.time.boot_id = Some("another boot".to_string());
         for wrong in [scan(99, [1]), scan(100, [1]), restarted] {
-            assert_eq!(ring.add_scan(&wrong), Err(RingError::WrongTime));
+            assert_eq!(add(&mut ring, &wrong), Err(RingError::WrongTime));
         }
         assert_eq!(ring.opening.as_ref(), Some(&fed));
 
         let next = scan(1_002, 50..150);
-        ring.add_scan(&next).unwrap();
+        add(&mut ring, &next).unwrap();
         fed.update(&next);
         assert_eq!(ring.opening, Some(fed));
         check(&ring);
@@ -864,9 +930,106 @@ mod tests {
     #[test]
     fn without_its_opening_state_a_replay_is_cold() {
         let mut ring = Ring::new(round_up);
-        ring.add_scan(&scan(100, [1])).unwrap();
+        add(&mut ring, &scan(100, [1])).unwrap();
         assert_eq!(ring.replay().kind(), ReplayKind::Exact);
         ring.opening = None;
         assert_eq!(ring.replay().kind(), ReplayKind::Cold);
+    }
+
+    #[test]
+    fn a_new_group_does_not_change_older_scans() {
+        let mut ring = Ring::new(round_up);
+        let [root, other_root] = [77_777, 88_888].map(|number| process(number).id);
+        let app = |id: &str| Group::App(AppId::Bundle(id.into()));
+        let groups = [
+            ProcessGroups::new(),
+            [(process(1).id, session_of(root))].into(),
+            [
+                (process(1).id, session_of(other_root)),
+                (process(2).id, app("com.example.first")),
+            ]
+            .into(),
+            [
+                (process(1).id, Group::System),
+                (process(2).id, app("com.example.second")),
+            ]
+            .into(),
+        ];
+        for (seconds, groups) in (100..).zip(&groups) {
+            ring.add_scan(&scan(seconds, [1, 2]), groups).unwrap();
+        }
+        let stored = |ring: &Ring| -> Vec<_> { ring.scans().map(|s| s.unwrap().groups).collect() };
+        assert_eq!(stored(&ring), groups);
+        check(&ring);
+
+        // The first two leave, along with what only they said about the processes.
+        ring.add_scan(&scan(702, [1, 2]), &groups[1]).unwrap();
+        let expected = [&groups[2], &groups[3], &groups[1]].map(Clone::clone);
+        assert_eq!(stored(&ring), expected);
+        check(&ring);
+    }
+
+    #[test]
+    fn a_replay_never_works_out_groups_again() {
+        // The paths and parents say something else about every one of these.
+        let mut scans = [100, 102, 104].map(|seconds| scan(seconds, [1, 2, 3, 4]));
+        for scan in &mut scans {
+            scan.processes[0].path = Some("/usr/local/bin/claude".to_string());
+            scan.processes[1].parent_pid = 1;
+            scan.processes[2].path = Some("/usr/libexec/logd".to_string());
+            scan.processes[3].path = Some("/Applications/Slack.app/Contents/MacOS/Slack".into());
+        }
+        let stored: ProcessGroups = [
+            (process(1).id, Group::System),
+            (process(2).id, Group::App(AppId::Bundle("com.gone".into()))),
+            (process(3).id, session_of(process(77_777).id)),
+            (process(4).id, Group::Single(process(4).id)),
+        ]
+        .into();
+        let mut ring = Ring::new(round_up);
+        for scan in &scans {
+            ring.add_scan(scan, &stored).unwrap();
+        }
+        let exact: Vec<_> = ring.replay().map(|r| r.unwrap().groups).collect();
+        let cold: Vec<_> = Replay::cold(ring.scans())
+            .map(|r| r.unwrap().groups)
+            .collect();
+        assert_eq!(exact, [stored.clone(), stored]);
+        assert_eq!(cold, exact);
+    }
+
+    #[test]
+    fn the_ring_does_not_share_text_with_anyone() {
+        let id: Arc<str> = "com.example.app".into();
+        let groups = [(process(1).id, Group::App(AppId::Bundle(id.clone())))].into();
+        let mut ring = Ring::new(round_up);
+        ring.add_scan(&scan(100, [1]), &groups).unwrap();
+        // Ours, and the one in `groups`.
+        assert_eq!(Arc::strong_count(&id), 2);
+    }
+
+    #[test]
+    fn missed_scans_add_up_in_order() {
+        let time = |seconds| MissedTime {
+            awake_ns: seconds,
+            total_ns: seconds,
+            wall: SystemTime::UNIX_EPOCH,
+        };
+        let missed = |failed, skipped, too_big, times: Option<(u64, u64)>| Missed {
+            failed,
+            skipped,
+            too_big,
+            times: times.map(|(first, last)| MissedTimes {
+                first: time(first),
+                last: time(last),
+            }),
+        };
+        let mut total = Missed::default();
+        total.add_later(missed(1, 0, 2, None));
+        assert_eq!(total, missed(1, 0, 2, None));
+        total.add_later(missed(0, 3, 0, Some((10, 20))));
+        total.add_later(missed(1, 1, 1, Some((30, 40))));
+        total.add_later(Missed::default());
+        assert_eq!(total, missed(2, 4, 3, Some((10, 40))));
     }
 }

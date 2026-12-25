@@ -1,7 +1,8 @@
 use crate::child_cpu::{ChildCpu, FoundCpu};
 use crate::clock::Timestamp;
+use crate::groups::ProcessGroups;
 use crate::process::{ProcessId, Scan};
-use crate::ring::{Missed, RecordError};
+use crate::ring::{RecordError, StoredScan};
 use crate::usage::{Usage, measure};
 use std::collections::HashSet;
 
@@ -17,6 +18,16 @@ pub enum ReplayKind {
     Cold,
 }
 
+/// One stored scan, and what was used since the one before it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replayed {
+    pub scan: Scan,
+    /// What live said at the time. A replay never works them out again, because the scans it
+    /// has may not show who started whom, and an app may have been moved or deleted since.
+    pub groups: ProcessGroups,
+    pub usage: Usage,
+}
+
 /// Goes through stored scans and works out CPU use again, one interval at a time.
 ///
 /// Results start with the second scan. What happened before the first one needs a scan that
@@ -25,19 +36,19 @@ pub struct Replay<I> {
     kind: ReplayKind,
     children: ChildCpu,
     scans: I,
-    before: Option<(Scan, Missed)>,
+    before: Option<StoredScan>,
     /// For a cold replay, the processes in the first scan and when it was taken.
     first: Option<(Timestamp, HashSet<ProcessId>)>,
     stopped: bool,
 }
 
-impl<I: Iterator<Item = Result<(Scan, Missed), RecordError>>> Replay<I> {
+impl<I: Iterator<Item = Result<StoredScan, RecordError>>> Replay<I> {
     /// `opening` is the accounting right after the first of these scans.
     pub(crate) fn exact(opening: ChildCpu, scans: I) -> Self {
         Self::new(ReplayKind::Exact, opening, scans)
     }
 
-    /// Replays scans on their own, each with the ones missed right after it.
+    /// Replays scans on their own.
     pub fn cold(scans: I) -> Self {
         Self::new(ReplayKind::Cold, ChildCpu::new(), scans)
     }
@@ -57,28 +68,33 @@ impl<I: Iterator<Item = Result<(Scan, Missed), RecordError>>> Replay<I> {
         self.kind
     }
 
-    fn next_usage(&mut self) -> Result<Option<(Scan, Usage)>, RecordError> {
-        let (before, missed) = match self.before.take() {
+    fn next_scan(&mut self) -> Result<Option<Replayed>, RecordError> {
+        let before = match self.before.take() {
             Some(before) => before,
             None => {
                 let Some(first) = self.scans.next().transpose()? else {
                     return Ok(None);
                 };
                 if self.kind == ReplayKind::Cold {
-                    self.children.update(&first.0);
-                    let running = first.0.processes.iter().map(|p| p.id).collect();
-                    self.first = Some((first.0.time.clone(), running));
+                    self.children.update(&first.scan);
+                    let running = first.scan.processes.iter().map(|p| p.id).collect();
+                    self.first = Some((first.scan.time.clone(), running));
                 }
                 first
             }
         };
-        let Some((scan, missed_after)) = self.scans.next().transpose()? else {
+        let Some(now) = self.scans.next().transpose()? else {
             return Ok(None);
         };
 
-        let mut usage = measure(&before, missed, &scan, &mut self.children);
+        let mut usage = measure(
+            &before.scan,
+            before.missed_after,
+            &now.scan,
+            &mut self.children,
+        );
         if let Some((time, running)) = &self.first {
-            for process in &scan.processes {
+            for process in &now.scan.processes {
                 // Live allows for processes that are listed a little late. Here that could credit
                 // one that was already running, so it has to have started after the first scan.
                 let started = process.started_awake_ns;
@@ -92,20 +108,24 @@ impl<I: Iterator<Item = Result<(Scan, Missed), RecordError>>> Replay<I> {
                 }
             }
         }
-        self.before = Some((scan.clone(), missed_after));
-        Ok(Some((scan, usage)))
+        self.before = Some(now.clone());
+        Ok(Some(Replayed {
+            scan: now.scan,
+            groups: now.groups,
+            usage,
+        }))
     }
 }
 
-/// Each scan after the first, with what was used since the one before it.
-impl<I: Iterator<Item = Result<(Scan, Missed), RecordError>>> Iterator for Replay<I> {
-    type Item = Result<(Scan, Usage), RecordError>;
+/// Each scan after the first.
+impl<I: Iterator<Item = Result<StoredScan, RecordError>>> Iterator for Replay<I> {
+    type Item = Result<Replayed, RecordError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.stopped {
             return None;
         }
-        let next = self.next_usage().transpose();
+        let next = self.next_scan().transpose();
         self.stopped = !matches!(next, Some(Ok(_)));
         next
     }
@@ -115,6 +135,7 @@ impl<I: Iterator<Item = Result<(Scan, Missed), RecordError>>> Iterator for Repla
 mod tests {
     use super::*;
     use crate::process::{ProcessSample, Reading, Source};
+    use crate::ring::Missed;
     use std::num::NonZeroU32;
     use std::time::{Duration, SystemTime};
 
@@ -160,6 +181,14 @@ mod tests {
         }
     }
 
+    fn stored(scan: Scan) -> Result<StoredScan, RecordError> {
+        Ok(StoredScan {
+            scan,
+            groups: ProcessGroups::new(),
+            missed_after: Missed::default(),
+        })
+    }
+
     #[test]
     fn cold_replay_never_guesses_that_a_process_is_new() {
         const MS: u64 = 1_000_000;
@@ -186,11 +215,12 @@ mod tests {
             scan(104, all(3)),
         ];
 
-        let replay = Replay::cold(scans.into_iter().map(|scan| Ok((scan, Missed::default()))));
+        let replay = Replay::cold(scans.into_iter().map(stored));
         let found: Vec<_> = replay
             .map(|result| {
-                let (scan, usage) = result.unwrap();
-                let found = scan.processes.iter().map(|p| usage.found_cpu[&p.id]);
+                let replayed = result.unwrap();
+                let processes = replayed.scan.processes.iter();
+                let found = processes.map(|p| replayed.usage.found_cpu[&p.id]);
                 found.collect::<Vec<_>>()
             })
             .collect();
@@ -213,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_replay_stops_at_a_bad_scan() {
-        let good = |seconds| Ok((scan(seconds, vec![]), Missed::default()));
+        let good = |seconds| stored(scan(seconds, vec![]));
         let bad = Err(RecordError::UnknownEntry(7));
         let mut replay =
             Replay::cold([good(100), good(102), bad, good(106), good(108)].into_iter());

@@ -1,4 +1,4 @@
-use crate::agents::is_agent;
+use crate::agents::agent_of;
 use crate::process::{ProcessId, ProcessSample, Reading};
 use std::collections::HashMap;
 
@@ -74,11 +74,11 @@ impl<'a> ProcessTree<'a> {
     pub fn session_root_of(&self, process: &ProcessSample) -> Option<ProcessId> {
         // Agents can start other agents, so the one closest to the top owns the session.
         for ancestor in self.ancestors_of(process).into_iter().rev() {
-            if is_agent(ancestor) {
+            if agent_of(ancestor).is_some() {
                 return Some(ancestor.id);
             }
         }
-        if is_agent(process) {
+        if agent_of(process).is_some() {
             Some(process.id)
         } else {
             None

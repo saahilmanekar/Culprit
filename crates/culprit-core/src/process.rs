@@ -8,7 +8,7 @@ const SLOW_SCAN: Duration = Duration::from_millis(200);
 /// A process, identified by its PID and start time.
 ///
 /// macOS reuses PIDs, so a PID alone can refer to different processes over time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProcessId {
     /// Same type as macOS's `pid_t`.
     pub pid: i32,
