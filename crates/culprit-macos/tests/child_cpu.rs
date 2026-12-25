@@ -1,6 +1,9 @@
 //! Measures a real family of processes on the real Mac. The simulated version is in
 //! culprit-core/tests/child_cpu_simulation.rs.
 
+mod common;
+
+use common::Helper;
 use culprit_core::child_cpu::{ChildCpu, FoundCpu};
 use culprit_core::cpu::process_rates;
 use culprit_core::lineage::ProcessTree;
@@ -46,9 +49,7 @@ fn family_total_matches_macos() {
     let mut last: Scan = scan().unwrap();
     tracker.update(&last);
 
-    // `collect` waits for it, so that macOS gives us its CPU time.
-    #[expect(clippy::zombie_processes)]
-    let family = Command::new("sh").args(["-c", FAMILY]).spawn().unwrap();
+    let mut family = Some(Helper::start(Command::new("sh").args(["-c", FAMILY])));
     let mut running = 0.0;
     let mut found = 0.0;
     let mut seen = HashSet::new();
@@ -57,8 +58,12 @@ fn family_total_matches_macos() {
     let mut scans_left = 2;
     while scans_left > 0 {
         thread::sleep(Duration::from_millis(100));
-        if expected.is_none() {
-            expected = collect(family.id() as i32);
+        if let Some(helper) = &family {
+            expected = collect(helper.child.id() as i32);
+            if expected.is_some() {
+                // It's finished and collected, so there's nothing left to stop.
+                mem::forget(family.take());
+            }
         } else {
             scans_left -= 1;
         }

@@ -1,14 +1,21 @@
 //! These compare our numbers with Apple's own tools on the real Mac. Everything keeps
 //! changing between readings, so each check allows for that.
 
-use culprit_core::system::{CoreTicks, Pressure};
+mod common;
+
+use common::Helper;
+use culprit_core::system::{CoreTicks, Pressure, SystemSample};
 use culprit_macos::process::scan;
-use culprit_macos::system::read;
-use std::process::{self, Command, Stdio};
+use culprit_macos::{clock, system};
+use std::process::{self, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MB: f64 = 1024.0 * 1024.0;
+
+fn read() -> SystemSample {
+    system::read().unwrap()
+}
 
 fn output_of(program: &str, args: &[&str]) -> String {
     let output = Command::new(program).args(args).output().unwrap();
@@ -35,6 +42,16 @@ fn busy_ticks(cores: &[CoreTicks]) -> u64 {
         .iter()
         .map(|core| u64::from(core.user) + u64::from(core.system) + u64::from(core.nice))
         .sum()
+}
+
+#[test]
+fn time_is_when_it_was_read() {
+    let before = clock::now().unwrap();
+    let sample = read();
+    let after = clock::now().unwrap();
+
+    assert!((before.awake_ns..=after.awake_ns).contains(&sample.time.awake_ns));
+    assert_eq!(sample.time.boot_id, before.boot_id);
 }
 
 #[test]
@@ -139,15 +156,13 @@ fn core_ticks_follow_real_work() {
         .parse()
         .unwrap();
 
-    // `yes` keeps one core busy until it's stopped.
-    let mut busy = Command::new("yes").stdout(Stdio::null()).spawn().unwrap();
+    let busy = Helper::busy();
     let started = Instant::now();
     let before = read().cores.unwrap();
     thread::sleep(Duration::from_millis(1500));
     let after = read().cores.unwrap();
     let seconds = started.elapsed().as_secs_f64();
-    busy.kill().unwrap();
-    busy.wait().unwrap();
+    drop(busy);
 
     assert_eq!(before.len(), core_count);
     assert_eq!(after.len(), core_count);

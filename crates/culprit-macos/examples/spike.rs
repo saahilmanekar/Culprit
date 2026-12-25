@@ -1,16 +1,12 @@
 use culprit_macos::process::{limits, scan};
 use culprit_macos::system;
-use std::time::Instant;
 
 // Activity Monitor counts a megabyte as 1024 × 1024 bytes.
 const MB: u64 = 1024 * 1024;
 
 fn main() {
-    let scan_started = Instant::now();
-    let samples = scan()
-        .expect("macOS should always list processes")
-        .processes;
-    let scan_time = scan_started.elapsed();
+    let scan = scan().expect("macOS should always list processes");
+    let samples = scan.processes;
     println!("{} processes", samples.len());
 
     let own_pid = std::process::id() as i32;
@@ -68,7 +64,7 @@ fn main() {
     );
     println!("memory and CPU unavailable for {no_usage} processes");
 
-    let system = system::read();
+    let system = system::read().expect("macOS should report the time");
     let memory = system.memory.expect("macOS should report memory stats");
     let pages = memory.gauges;
     let app = (pages.internal - pages.purgeable) * memory.page_size;
@@ -95,7 +91,7 @@ fn main() {
 
     println!(
         "scan took {} ms, spike had used {} ms of CPU by the end of it",
-        scan_time.as_millis(),
+        scan.took.as_millis(),
         own_cpu_ns / 1_000_000
     );
 }

@@ -1,4 +1,8 @@
 use crate::clock::Timestamp;
+use std::time::Duration;
+
+/// A tenth of the 2 s between scans.
+const SLOW_SCAN: Duration = Duration::from_millis(200);
 
 /// A process, identified by its PID and start time.
 ///
@@ -57,9 +61,19 @@ pub struct ProcessSample {
 pub struct Scan {
     /// Read just before the processes.
     pub time: Timestamp,
+    /// How long the scan took, not counting sleep.
+    pub took: Duration,
     pub processes: Vec<ProcessSample>,
     /// Processes that were there when the scan started, but exited before we could read them.
     pub exited_during: Vec<ProcessId>,
+}
+
+impl Scan {
+    /// Whether the scan took so long that its processes weren't read at nearly the same
+    /// moment, which makes their CPU rates less exact.
+    pub fn is_slow(&self) -> bool {
+        self.took > SLOW_SCAN
+    }
 }
 
 /// How many processes macOS allows at once. Zombies count towards both limits.
@@ -73,6 +87,7 @@ pub struct ProcessLimits {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::time::SystemTime;
 
     const SESSION: ProcessId = ProcessId {
         pid: 4821,
@@ -95,6 +110,24 @@ mod tests {
             started_at_us: 1_000,
         };
         assert_eq!(SESSION, seen_again);
+    }
+
+    #[test]
+    fn a_scan_is_slow_past_200_ms() {
+        let mut scan = Scan {
+            time: Timestamp {
+                awake_ns: 0,
+                total_ns: 0,
+                wall: SystemTime::UNIX_EPOCH,
+                boot_id: None,
+            },
+            took: Duration::from_millis(200),
+            processes: Vec::new(),
+            exited_during: Vec::new(),
+        };
+        assert!(!scan.is_slow());
+        scan.took = Duration::from_millis(201);
+        assert!(scan.is_slow());
     }
 
     #[test]
