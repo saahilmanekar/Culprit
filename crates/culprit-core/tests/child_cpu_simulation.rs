@@ -5,6 +5,7 @@ use culprit_core::child_cpu::{ChildCpu, FoundCpu};
 use culprit_core::clock::Timestamp;
 use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime};
 
 const RUNS: u64 = 50;
@@ -217,6 +218,7 @@ impl World {
         Scan {
             time,
             took: Duration::from_millis(5),
+            core_count: NonZeroU32::new(1_000).unwrap(),
             processes,
             exited_during,
         }
@@ -269,7 +271,7 @@ fn simulate(name: &str, trouble: Trouble) -> Results {
     let mut results = Results::default();
     for seed in 0..RUNS {
         let mut world = World::new(seed, trouble);
-        let mut tracker = ChildCpu::new(1_000);
+        let mut tracker = ChildCpu::new();
         let mut own = OwnCpu::default();
         let mut found_ns = 0;
         let mut too_much = false;

@@ -41,8 +41,7 @@ fn collect(pid: i32) -> Option<f64> {
 #[test]
 fn family_total_matches_macos() {
     let us = process::id() as i32;
-    let cores = thread::available_parallelism().unwrap().get();
-    let mut tracker = ChildCpu::new(cores);
+    let mut tracker = ChildCpu::new();
     // If anything exits during the very first scan, the tracker doesn't trust the second one,
     // so do both before starting the family.
     tracker.update(&scan().unwrap());

@@ -1,4 +1,5 @@
 use crate::clock::Timestamp;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 /// A tenth of the 2 s between scans.
@@ -63,6 +64,8 @@ pub struct Scan {
     pub time: Timestamp,
     /// How long the scan took, not counting sleep.
     pub took: Duration,
+    /// Cores macOS could use at the time.
+    pub core_count: NonZeroU32,
     pub processes: Vec<ProcessSample>,
     /// Processes that were there when the scan started, but exited before we could read them.
     pub exited_during: Vec<ProcessId>,
@@ -122,6 +125,7 @@ mod tests {
                 boot_id: None,
             },
             took: Duration::from_millis(200),
+            core_count: NonZeroU32::new(8).unwrap(),
             processes: Vec::new(),
             exited_during: Vec::new(),
         };

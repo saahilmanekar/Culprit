@@ -3,6 +3,7 @@ use crate::cpu::started_after;
 use crate::lineage::ProcessTree;
 use crate::process::{ProcessId, ProcessSample, Scan};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 
 /// Scans take a moment, so exited children can seem to use slightly more CPU than the Mac
 /// has.
@@ -35,9 +36,11 @@ pub enum FoundCpu {
 ///   than the Mac could have done.
 /// - When a parent exits before its child, the last of the child's CPU is lost.
 /// - When a coding agent exits, the last of its CPU goes to whatever started it.
+#[derive(Default)]
 pub struct ChildCpu {
-    core_count: usize,
     last_scan: Option<Timestamp>,
+    /// From the last scan.
+    core_count: Option<NonZeroU32>,
     /// One for each process in the last scan, so this can't grow beyond the process list.
     tallies: HashMap<ProcessId, Tally>,
 }
@@ -87,12 +90,8 @@ impl Tally {
 }
 
 impl ChildCpu {
-    pub fn new(core_count: usize) -> Self {
-        Self {
-            core_count,
-            last_scan: None,
-            tallies: HashMap::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Takes the next scan and returns the CPU each process's exited children used that we
@@ -100,7 +99,10 @@ impl ChildCpu {
     pub fn update(&mut self, scan: &Scan) -> HashMap<ProcessId, Option<FoundCpu>> {
         let gap = self.last_scan.as_ref().map(|last| gap(last, &scan.time));
         // Counters pause during sleep like the awake clock does, so tallies stay correct.
-        if !matches!(gap, Some(Gap::Awake { .. } | Gap::Slept { .. })) {
+        let comparable = matches!(gap, Some(Gap::Awake { .. } | Gap::Slept { .. }));
+        // If the core count changed, we don't know when, so we can't tell how much CPU was
+        // possible in between.
+        if !comparable || self.core_count != Some(scan.core_count) {
             self.last_scan = None;
             self.tallies.clear();
         }
@@ -116,6 +118,7 @@ impl ChildCpu {
             found.insert(process.id, self.settle(process, parent, wait, scan));
         }
         self.last_scan = Some(scan.time.clone());
+        self.core_count = Some(scan.core_count);
         found
     }
 
@@ -235,7 +238,7 @@ impl ChildCpu {
         };
 
         let elapsed_ns = scan.time.awake_ns.saturating_sub(since_awake_ns);
-        let most_possible = elapsed_ns as f64 * self.core_count as f64 * CAPACITY_SLACK;
+        let most_possible = elapsed_ns as f64 * f64::from(scan.core_count.get()) * CAPACITY_SLACK;
         if was_doubtful || ns as f64 > most_possible {
             return Some(FoundCpu::SetAside { ns });
         }
@@ -313,6 +316,7 @@ mod tests {
                 boot_id: Some("this boot".to_string()),
             },
             took: Duration::from_millis(5),
+            core_count: NonZeroU32::new(8).unwrap(),
             processes: all,
             exited_during: Vec::new(),
         }
@@ -336,7 +340,7 @@ mod tests {
 
     impl Session {
         fn new(first: &Scan) -> Self {
-            let mut tracker = ChildCpu::new(8);
+            let mut tracker = ChildCpu::new();
             tracker.update(first);
             Self { tracker }
         }
@@ -527,6 +531,28 @@ mod tests {
             let mut session = Session::new(&scan(100, &[claude(0)]));
             assert_eq!(session.next(&scan(102, &[claude(ns)])), expected);
         }
+    }
+
+    #[test]
+    fn a_new_core_count_starts_over() {
+        let child = process(COMPILER, CLAUDE, 2 * SECOND, 0);
+        let mut session = Session::new(&scan(100, &[process(CLAUDE, LAUNCHD, 0, 0), child]));
+        let mut next = |seconds, children_ns| {
+            let mut now = scan(seconds, &[process(CLAUDE, LAUNCHD, 0, children_ns)]);
+            now.core_count = NonZeroU32::new(4).unwrap();
+            session.next(&now)
+        };
+
+        assert_eq!(next(102, 3 * SECOND), None);
+        assert_eq!(next(104, 4 * SECOND), credited(SECOND, 102));
+        // 4 cores can do 8 s of work in 2 s, where 8 could have done 16.
+        assert_eq!(next(106, 14 * SECOND), set_aside(10 * SECOND));
+
+        let mut new = process(CLAUDE, LAUNCHD, 0, SECOND);
+        new.started_awake_ns = Some(101 * SECOND);
+        let mut after = scan(102, &[new]);
+        after.core_count = NonZeroU32::new(4).unwrap();
+        assert_eq!(Session::new(&scan(100, &[])).next(&after), None);
     }
 
     #[test]

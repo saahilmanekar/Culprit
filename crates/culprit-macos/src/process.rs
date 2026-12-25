@@ -7,6 +7,7 @@ use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::num::NonZeroU32;
 use std::time::Instant;
 use std::{io, ptr};
 
@@ -21,6 +22,7 @@ pub fn scan() -> io::Result<Scan> {
     // This clock pauses during sleep, like the awake clock.
     let started = Instant::now();
     let time = clock::now().ok_or_else(|| io::Error::other("couldn't read the clocks"))?;
+    let core_count = check_core_count(read_setting(c"hw.logicalcpu")?)?;
     let timebase = timebase();
 
     // List everything before reading any usage, so a child that's missing from the list has
@@ -39,9 +41,15 @@ pub fn scan() -> io::Result<Scan> {
     Ok(Scan {
         time,
         took: started.elapsed(),
+        core_count,
         processes,
         exited_during,
     })
+}
+
+/// Without a real core count, we couldn't tell possible CPU amounts from impossible ones.
+fn check_core_count(count: u32) -> io::Result<NonZeroU32> {
+    NonZeroU32::new(count).ok_or_else(|| io::Error::other("macOS said it has no cores"))
 }
 
 fn list() -> io::Result<Vec<KinfoProc>> {
@@ -226,6 +234,13 @@ mod tests {
     fn a_list_that_does_not_fit_is_not_cut_short() {
         assert!(list_up_to(10).unwrap().is_none());
         assert!(list().unwrap().len() > 10);
+    }
+
+    #[test]
+    fn a_missing_or_zero_core_count_is_an_error() {
+        assert!(read_setting(c"hw.no_such_setting").is_err());
+        assert!(check_core_count(0).is_err());
+        assert_eq!(check_core_count(10).unwrap().get(), 10);
     }
 
     #[test]
