@@ -741,7 +741,7 @@ impl CpuUse {
     /// This isn't its share of the whole window: 8 cores for 2 s out of 10 s is still 8 here.
     /// For that, compare `ns` with `Summary::covered_ns`, which only shows what we measured.
     pub fn average_cores(&self) -> Option<f64> {
-        (self.measured_ns > 0).then(|| self.ns as f64 / self.measured_ns as f64)
+        (self.measured_ns > 0).then_some(self.ns as f64 / self.measured_ns as f64)
     }
 }
 
