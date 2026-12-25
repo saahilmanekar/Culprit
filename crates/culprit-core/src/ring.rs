@@ -111,6 +111,20 @@ impl Missed {
         self.failed == 0 && self.skipped == 0 && self.too_big == 0
     }
 
+    /// Adds what was missed after this.
+    pub(crate) fn add_later(&mut self, later: Self) {
+        self.failed += later.failed;
+        self.skipped += later.skipped;
+        self.too_big += later.too_big;
+        self.times = match (self.times, later.times) {
+            (Some(earlier), Some(later)) => Some(MissedTimes {
+                first: earlier.first,
+                last: later.last,
+            }),
+            (earlier, later) => earlier.or(later),
+        };
+    }
+
     fn note_time(&mut self, time: &Timestamp) {
         let last = MissedTime {
             awake_ns: time.awake_ns,
@@ -992,5 +1006,30 @@ mod tests {
         ring.add_scan(&scan(100, [1]), &groups).unwrap();
         // Ours, and the one in `groups`.
         assert_eq!(Arc::strong_count(&id), 2);
+    }
+
+    #[test]
+    fn missed_scans_add_up_in_order() {
+        let time = |seconds| MissedTime {
+            awake_ns: seconds,
+            total_ns: seconds,
+            wall: SystemTime::UNIX_EPOCH,
+        };
+        let missed = |failed, skipped, too_big, times: Option<(u64, u64)>| Missed {
+            failed,
+            skipped,
+            too_big,
+            times: times.map(|(first, last)| MissedTimes {
+                first: time(first),
+                last: time(last),
+            }),
+        };
+        let mut total = Missed::default();
+        total.add_later(missed(1, 0, 2, None));
+        assert_eq!(total, missed(1, 0, 2, None));
+        total.add_later(missed(0, 3, 0, Some((10, 20))));
+        total.add_later(missed(1, 1, 1, Some((30, 40))));
+        total.add_later(Missed::default());
+        assert_eq!(total, missed(2, 4, 3, Some((10, 40))));
     }
 }

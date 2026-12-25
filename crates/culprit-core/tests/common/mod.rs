@@ -216,7 +216,8 @@ impl World {
                     _ => "/bin/zsh".to_string(),
                 }),
                 zombie: process.zombie_for.is_some(),
-                footprint: None,
+                // Any number that changes will do.
+                footprint: reading(process.own_ns / 10 + 1),
                 cpu_ns: reading(process.own_ns),
                 children_cpu_ns: reading(process.children_ns),
             });

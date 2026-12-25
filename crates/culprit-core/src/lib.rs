@@ -14,5 +14,6 @@ mod records;
 pub mod replay;
 pub mod ring;
 pub mod sessions;
+pub mod summaries;
 pub mod system;
 pub mod usage;

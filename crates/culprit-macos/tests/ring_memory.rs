@@ -5,12 +5,15 @@
 //! growing a list always copies it, while macOS can often make it bigger without a copy.
 
 use culprit_core::agents::agent_of;
-use culprit_core::clock::Timestamp;
+use culprit_core::child_cpu::FoundCpu;
+use culprit_core::clock::{Gap, Timestamp};
 use culprit_core::groups::{AppId, Group, Groups, ProcessGroups};
 use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
-use culprit_core::ring::Ring;
+use culprit_core::ring::{Missed, Ring};
 use culprit_core::sessions::{Session, Sessions};
+use culprit_core::summaries::Summaries;
 use culprit_core::system::{CoreTicks, SystemSample};
+use culprit_core::usage::{Interval, Usage};
 use culprit_macos::allocation::allocated_size;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -251,4 +254,90 @@ fn session_and_group_memory_is_counted_right() {
             "after {count} processes: counted {counted} bytes, really {real}"
         );
     }
+}
+
+/// Runs summaries for a while, where `new` processes replace old ones in every scan.
+fn summarize(name: &str, count: u64, new: u64, folder: &str) {
+    let start = ALLOCATED.get();
+    let mut summaries = Summaries::new();
+    let (mut most_kept, mut most_extra, mut most_rows, mut windows) = (0, 0, 0, 0);
+    let mut after_first = 0;
+    for turn in 0..151 {
+        let first = turn * new;
+        let scan = Scan {
+            time: time(100 + turn * 2),
+            took: Duration::from_millis(5),
+            core_count: NonZeroU32::new(10).unwrap(),
+            processes: (first..first + count).map(|n| process(n, "")).collect(),
+            exited_during: Vec::new(),
+        };
+        // Half stand alone, which takes the most rows, and the rest are in ever new apps.
+        let groups: ProcessGroups = (first..first + count)
+            .map(|n| {
+                let id = process(n, "").id;
+                let group = match n % 2 {
+                    0 => Group::Single(id),
+                    _ => Group::App(AppId::Folder(format!("{folder}/{n}.app").into())),
+                };
+                (id, group)
+            })
+            .collect();
+        let usage = (turn > 0).then(|| Usage {
+            interval: Interval {
+                gap: Gap::Awake {
+                    awake_ns: 2_000_000_000,
+                },
+                missed: Missed::default(),
+            },
+            average_cores: groups.keys().map(|id| (*id, Some(0.1))).collect(),
+            found_cpu: groups
+                .keys()
+                .map(|id| (*id, Some(FoundCpu::SetAside { ns: 1 })))
+                .collect(),
+        });
+        let before = ALLOCATED.get();
+        PEAK.set(before);
+        let summary = summaries.add(&scan, &groups, usage.as_ref());
+        most_extra = most_extra.max(PEAK.get() - before);
+        drop((scan, groups, usage));
+        if let Some(summary) = summary {
+            most_rows = most_rows.max(summary.workloads.len());
+            windows += 1;
+        }
+
+        // With everything else gone, only the summaries still hold on to app names.
+        let counted = summaries.retained_bytes(allocated_size) - size_of::<Summaries>();
+        let real = ALLOCATED.get() - start;
+        assert!(
+            counted.abs_diff(real) <= 100 + real / 200,
+            "{name}: counted {counted} bytes, really {real}"
+        );
+        most_kept = most_kept.max(real);
+        if windows == 1 && after_first == 0 {
+            after_first = most_kept;
+        }
+    }
+    assert_eq!(windows, 30);
+    // It starts over with every window, so later ones don't need more than the first.
+    assert!(
+        most_kept <= after_first + after_first / 50,
+        "{name}: it keeps growing"
+    );
+    drop(summaries);
+    assert_eq!(ALLOCATED.get(), start, "{name}: something leaked");
+    println!(
+        "{name}: summaries kept at most {:.2} MB, needed up to {:.2} MB more for a moment, and \
+         had up to {most_rows} workloads",
+        most_kept as f64 / 1e6,
+        most_extra as f64 / 1e6
+    );
+}
+
+#[test]
+fn summary_memory_is_counted_right_and_stays_bounded() {
+    summarize("600 processes", 600, 0, "/Applications");
+    summarize("600, 100 new a second", 600, 200, "/Applications");
+    summarize("4,000, all replaced", 4_000, 4_000, "/Applications");
+    let long = "/x".repeat(512);
+    summarize("4,000, all replaced, long folders", 4_000, 4_000, &long);
 }

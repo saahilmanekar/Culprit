@@ -12,8 +12,9 @@ use culprit_core::process::Scan;
 use culprit_core::replay::{Replay, ReplayKind, Replayed};
 use culprit_core::ring::{Missed, RingError};
 use culprit_core::sessions::Sessions;
+use culprit_core::summaries::{Summaries, Summary, Workload};
 use culprit_core::system::SystemSample;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
 const SECOND: u64 = 1_000 * MS;
@@ -368,4 +369,126 @@ fn only_a_normal_gap_is_continuous() {
     assert!(matches!(gap, Gap::Slept { .. }) && !continuous);
     let (gap, _, continuous) = interval_after(|scan, _| scan.time.boot_id = None);
     assert_eq!((gap, continuous), (Gap::UnknownBoot, false));
+}
+
+/// Adds up a window again, one process at a time, without grouping anything.
+fn assert_adds_up(summary: &Summary, live: &Live, name: &str) {
+    let inside: Vec<_> = live
+        .iter()
+        .filter(|(scan, _)| {
+            scan.time.awake_ns > summary.start.awake_ns
+                && scan.time.awake_ns <= summary.end.awake_ns
+        })
+        .collect();
+    assert_eq!(summary.steps as usize, inside.len(), "{name}");
+
+    let (mut cpu_ns, mut cpu_taken, mut bytes, mut bytes_taken) = (0, 0, 0, 0);
+    let (mut credited, mut set_aside, mut unknown, mut expected) = (0, 0, 0, 0);
+    for (scan, added) in inside {
+        let usage = added.usage.as_ref().unwrap();
+        let Gap::Awake { awake_ns } = usage.interval.gap else {
+            panic!("{name}: a broken step ended up in a window");
+        };
+        for process in &scan.processes {
+            expected += 1;
+            if let Some(cores) = usage.average_cores[&process.id] {
+                cpu_ns += (cores * awake_ns as f64).round() as u64;
+                cpu_taken += 1;
+            }
+            if let Some(footprint) = process.footprint {
+                bytes += footprint.value;
+                bytes_taken += 1;
+            }
+            match usage.found_cpu[&process.id] {
+                Some(FoundCpu::Credited { ns, .. }) => credited += ns,
+                Some(FoundCpu::SetAside { ns }) => set_aside += ns,
+                None => unknown += 1,
+            }
+        }
+    }
+
+    let all = summary.workloads.values();
+    let total = |amount: fn(&Workload) -> u64| -> u64 { all.clone().map(amount).sum() };
+    assert_eq!(total(|w| w.cpu.ns), cpu_ns, "{name}");
+    assert_eq!(total(|w| w.cpu.readings.taken.into()), cpu_taken, "{name}");
+    assert_eq!(
+        total(|w| w.cpu.readings.expected.into()),
+        expected,
+        "{name}"
+    );
+    assert_eq!(total(|w| w.memory.sum), bytes, "{name}");
+    assert_eq!(
+        total(|w| w.memory.readings.taken.into()),
+        bytes_taken,
+        "{name}"
+    );
+    assert_eq!(
+        total(|w| w.memory.readings.expected.into()),
+        expected,
+        "{name}"
+    );
+    assert_eq!(total(|w| w.found_cpu.credited_ns), credited, "{name}");
+    assert_eq!(total(|w| w.found_cpu.set_aside_ns), set_aside, "{name}");
+    assert_eq!(total(|w| w.found_cpu.unknown.into()), unknown, "{name}");
+}
+
+/// The same scans, starting where one of live's windows started, have to give the same
+/// summaries. That says nothing about whether the readings themselves were right.
+#[test]
+fn replay_gives_the_same_summaries_as_live() {
+    let (mut compared, mut interrupted, mut dropped) = (0, 0, 0);
+    for (name, trouble) in kinds_of_trouble() {
+        for seed in 0..4 {
+            let mut world = World::new(seed, trouble);
+            let mut history = History::with_limit(200_000, round_up, bundle_id);
+            let mut summaries = Summaries::new();
+            let mut live: Live = Vec::new();
+            let mut live_summaries = Vec::new();
+            for _ in 0..80 {
+                for _ in 0..100 {
+                    world.step();
+                }
+                if world.random.chance(trouble.sleep / 4) {
+                    world.asleep_ns += 600 * SECOND;
+                }
+                let scan = world.scan();
+                if world.random.chance(trouble.skipped_scan) {
+                    history.add_skipped(&scan.time);
+                    continue;
+                }
+                let added = history.add_scan(scan.clone()).unwrap();
+                let summary = summaries.add(&scan, &added.groups, added.usage.as_ref());
+                live.push((scan, added));
+                if let Some(summary) = summary {
+                    assert_adds_up(&summary, &live, name);
+                    interrupted += u32::from(summary.interrupted_by.is_some());
+                    live_summaries.push(summary);
+                }
+            }
+
+            let stored: Vec<_> = history.ring().scans().map(Result::unwrap).collect();
+            let replayed: Vec<_> = history.ring().replay().map(Result::unwrap).collect();
+            dropped += live.len() - stored.len();
+            let positions: HashMap<_, _> = (0..)
+                .zip(&stored)
+                .map(|(index, stored)| (stored.scan.time.awake_ns, index))
+                .collect();
+            for (index, first) in live_summaries.iter().enumerate() {
+                let Some(&start) = positions.get(&first.start.awake_ns) else {
+                    continue;
+                };
+                let opening = &stored[start];
+                let mut summaries = Summaries::new();
+                assert_eq!(summaries.add(&opening.scan, &opening.groups, None), None);
+                let again: Vec<_> = replayed[start..]
+                    .iter()
+                    .filter_map(|r| summaries.add(&r.scan, &r.groups, Some(&r.usage)))
+                    .collect();
+                assert_eq!(again, live_summaries[index..], "{name}");
+                compared += again.len();
+            }
+        }
+    }
+    println!("{compared} summaries compared, {interrupted} interrupted, {dropped} scans dropped");
+    assert!(compared > 100 && interrupted > 5 && dropped > 100);
 }
