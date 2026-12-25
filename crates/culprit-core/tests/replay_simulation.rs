@@ -1,0 +1,320 @@
+//! Checks that a replay gives the same results as live did, on simulated processes. That
+//! doesn't mean live was right, which is what the child CPU simulation checks.
+
+mod common;
+
+use common::{MS, Trouble, World};
+use culprit_core::child_cpu::FoundCpu;
+use culprit_core::clock::Gap;
+use culprit_core::history::History;
+use culprit_core::process::Scan;
+use culprit_core::replay::{Replay, ReplayKind};
+use culprit_core::ring::{Missed, RingError};
+use culprit_core::system::SystemSample;
+use culprit_core::usage::Usage;
+use std::num::NonZeroU32;
+
+const SECOND: u64 = 1_000 * MS;
+
+/// Live results so far, each with its scan.
+type Live = Vec<(Scan, Option<Usage>)>;
+
+fn round_up(bytes: usize) -> usize {
+    bytes.next_multiple_of(16)
+}
+
+fn kinds_of_trouble() -> [(&'static str, Trouble); 8] {
+    let none = Trouble::default();
+    let everything = Trouble {
+        skipped_scan: 20,
+        sleep: 10,
+        orphan: true,
+        unreadable_child: 6,
+        failed_reading: 5,
+        missed_process: 5,
+    };
+    [
+        ("normal", none),
+        (
+            "skipped scans",
+            Trouble {
+                skipped_scan: 30,
+                ..none
+            },
+        ),
+        ("sleep", Trouble { sleep: 20, ..none }),
+        (
+            "orphans",
+            Trouble {
+                orphan: true,
+                ..none
+            },
+        ),
+        (
+            "unreadable children",
+            Trouble {
+                unreadable_child: 6,
+                ..none
+            },
+        ),
+        (
+            "failed readings",
+            Trouble {
+                failed_reading: 10,
+                ..none
+            },
+        ),
+        (
+            "missed processes",
+            Trouble {
+                missed_process: 5,
+                ..none
+            },
+        ),
+        ("everything", everything),
+    ]
+}
+
+/// Checks a replay of what's in the ring against what live said about the same scans.
+fn assert_same(history: &History, live: &Live, name: &str) {
+    let replay = history.ring().replay();
+    assert_eq!(replay.kind(), ReplayKind::Exact);
+    let replayed: Vec<_> = replay.map(Result::unwrap).collect();
+
+    let kept = history.ring().scans().count();
+    let expected = &live[live.len() - kept..];
+    assert_eq!(
+        expected[0].0,
+        history.ring().scans().next().unwrap().unwrap().0
+    );
+    // The first scan in the ring only gets a starting point, not a result.
+    assert_eq!(replayed.len(), kept - 1);
+    for ((scan, usage), (live_scan, live_usage)) in replayed.iter().zip(&expected[1..]) {
+        assert_eq!(scan, live_scan, "{name}");
+        assert_eq!(Some(usage), live_usage.as_ref(), "{name}");
+    }
+}
+
+/// Runs random families with everything that can happen to a scan, and checks the replay after
+/// every one of them.
+#[test]
+fn exact_replay_matches_live() {
+    let (mut dropped, mut rejected, mut found) = (0, 0, 0);
+    for (name, trouble) in kinds_of_trouble() {
+        for seed in 0..8 {
+            let mut world = World::new(seed, trouble);
+            let mut history = History::with_limit(25_000 + seed as usize * 8_000, round_up);
+            let mut live: Live = Vec::new();
+            let mut cores = 1_000;
+            for _ in 0..60 {
+                for _ in 0..[20, 20, 20, 100][world.random.below(4) as usize] {
+                    world.step();
+                }
+                if world.random.chance(trouble.sleep) {
+                    world.asleep_ns += 600 * SECOND;
+                }
+                let mut scan = world.scan();
+                if world.random.chance(trouble.skipped_scan) {
+                    history.add_skipped(&scan.time);
+                    continue;
+                }
+                if world.random.chance(4) {
+                    history.add_failed(None);
+                    continue;
+                }
+                if world.random.chance(4) {
+                    cores = 1_010 - cores;
+                }
+                scan.core_count = NonZeroU32::new(cores).unwrap();
+                if world.random.chance(4) {
+                    scan.time.boot_id = None;
+                }
+
+                // These all have to be turned away without live noticing.
+                let mut bad = scan.clone();
+                let wrong = match world.random.below(20) {
+                    0 => {
+                        bad.time.boot_id = Some("another boot".to_string());
+                        // Without the last boot ID, nobody can tell it's another boot.
+                        let last = live.last().map(|(scan, _)| &scan.time.boot_id);
+                        last.is_some_and(|boot_id| boot_id.is_some())
+                    }
+                    1 => {
+                        bad.time.awake_ns = 0;
+                        !live.is_empty()
+                    }
+                    2 => {
+                        let one = bad.processes[0].clone();
+                        bad.processes = vec![one; 2_000];
+                        true
+                    }
+                    _ => false,
+                };
+                if wrong {
+                    let error = history.add_scan(bad).unwrap_err();
+                    assert!(matches!(error, RingError::WrongTime | RingError::TooBig));
+                    rejected += 1;
+                }
+
+                let usage = history.add_scan(scan.clone()).unwrap();
+                assert_eq!(usage.is_none(), live.is_empty());
+                let results = usage.iter().flat_map(|usage| usage.found_cpu.values());
+                found += results.flatten().count();
+                live.push((scan, usage));
+                assert_same(&history, &live, name);
+            }
+            dropped += live.len() - history.ring().scans().count();
+        }
+    }
+    println!("{dropped} scans dropped, {rejected} rejected, {found} child CPU results compared");
+    assert!(dropped > 500 && rejected > 100 && found > 10_000);
+}
+
+fn system_sample(scan: &Scan) -> SystemSample {
+    SystemSample {
+        time: scan.time.clone(),
+        cores: None,
+        memory: None,
+        swap_used: None,
+        pressure: None,
+        load_average: None,
+    }
+}
+
+#[test]
+fn replay_matches_after_the_ring_empties() {
+    for (name, trouble) in kinds_of_trouble() {
+        let mut world = World::new(3, trouble);
+        let mut history = History::new(round_up);
+        let mut live: Live = Vec::new();
+        for turn in 0..30 {
+            for _ in 0..20 {
+                world.step();
+            }
+            if turn == 15 {
+                // Every scan fails for eleven minutes, while system samples carry on.
+                for _ in 0..330 {
+                    world.awake_ns += 2 * SECOND;
+                    let failed = world.scan();
+                    history.add_failed(Some(&failed.time));
+                    history.add_system_sample(system_sample(&failed)).unwrap();
+                }
+                assert_eq!(history.ring().scans().count(), 0);
+                assert_eq!(history.ring().replay().count(), 0);
+                world.step();
+            }
+            let scan = world.scan();
+            let usage = history.add_scan(scan.clone()).unwrap();
+            if turn == 15 {
+                // Live still says how long it was, and how much is missing.
+                let interval = usage.as_ref().unwrap().interval;
+                assert!(!interval.is_continuous());
+                assert_eq!(interval.missed.failed, 330);
+                assert!(matches!(interval.gap, Gap::Awake { awake_ns } if awake_ns > 660 * SECOND));
+            }
+            live.push((scan, usage));
+            assert_same(&history, &live, name);
+        }
+    }
+}
+
+#[test]
+fn cold_replay_only_credits_processes_that_started_later() {
+    let (mut set_aside, mut credited) = (0, 0);
+    for (name, trouble) in kinds_of_trouble() {
+        for seed in 0..8 {
+            let mut world = World::new(seed, trouble);
+            let mut history = History::new(round_up);
+            let mut live: Live = Vec::new();
+            for _ in 0..60 {
+                for _ in 0..20 {
+                    world.step();
+                }
+                let scan = world.scan();
+                let usage = history.add_scan(scan.clone()).unwrap();
+                live.push((scan, usage));
+            }
+
+            for start in [0, 10, 30] {
+                let replay = Replay::cold(history.ring().scans().skip(start));
+                assert_eq!(replay.kind(), ReplayKind::Cold);
+                let first = &live[start].0;
+                let replayed: Vec<_> = replay.map(Result::unwrap).collect();
+                assert_eq!(replayed.len(), live.len() - start - 1);
+                for ((scan, usage), (live_scan, expected)) in
+                    replayed.iter().zip(&live[start + 1..])
+                {
+                    let expected = expected.as_ref().unwrap();
+                    assert_eq!(scan, live_scan, "{name}");
+                    assert_eq!(usage.interval, expected.interval, "{name}");
+                    assert_eq!(usage.average_cores, expected.average_cores, "{name}");
+                    for process in &scan.processes {
+                        let found = usage.found_cpu[&process.id];
+                        let started = process.started_awake_ns;
+                        if started.is_some_and(|started| started > first.time.awake_ns)
+                            && !first.processes.iter().any(|p| p.id == process.id)
+                        {
+                            assert_eq!(found, expected.found_cpu[&process.id], "{name}");
+                            credited += u64::from(matches!(found, Some(FoundCpu::Credited { .. })));
+                        } else {
+                            assert!(!matches!(found, Some(FoundCpu::Credited { .. })), "{name}");
+                            set_aside += u64::from(found.is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{credited} credited, {set_aside} set aside");
+    assert!(credited > 1_000 && set_aside > 1_000);
+}
+
+/// What live and a replay say about the time between two scans.
+fn interval_after(change: impl Fn(&mut Scan, &mut History)) -> (Gap, Missed, bool) {
+    let mut world = World::new(1, Trouble::default());
+    let mut history = History::new(round_up);
+    history.add_scan(world.scan()).unwrap();
+    world.awake_ns += 2 * SECOND;
+    let mut next = world.scan();
+    change(&mut next, &mut history);
+    let live = history.add_scan(next).unwrap().unwrap();
+    let (_, replayed) = history.ring().replay().next().unwrap().unwrap();
+    assert_eq!(live, replayed);
+    let interval = live.interval;
+    (interval.gap, interval.missed, interval.is_continuous())
+}
+
+#[test]
+fn only_a_normal_gap_is_continuous() {
+    let awake = |awake_ns| Gap::Awake { awake_ns };
+    let later = |ns: u64| {
+        interval_after(move |scan, _| {
+            scan.time.awake_ns += ns;
+            scan.time.total_ns += ns;
+        })
+    };
+    let none = Missed::default();
+    assert_eq!(later(0), (awake(2 * SECOND), none, true));
+    assert_eq!(later(SECOND), (awake(3 * SECOND), none, true));
+    // Late, even though nobody noted a missed scan.
+    assert_eq!(later(SECOND + 1), (awake(3 * SECOND + 1), none, false));
+
+    let (gap, missed, continuous) = interval_after(|_, history| history.add_failed(None));
+    assert_eq!(
+        (gap, missed.failed, continuous),
+        (awake(2 * SECOND), 1, false)
+    );
+    let (_, missed, continuous) = interval_after(|scan, history| history.add_skipped(&scan.time));
+    assert_eq!((missed.skipped, continuous), (1, false));
+    let (_, missed, continuous) = interval_after(|scan, history| {
+        let mut too_big = scan.clone();
+        too_big.processes = vec![too_big.processes[0].clone(); 200_000];
+        assert_eq!(history.add_scan(too_big), Err(RingError::TooBig));
+    });
+    assert_eq!((missed.too_big, continuous), (1, false));
+
+    let (gap, _, continuous) = interval_after(|scan, _| scan.time.total_ns += 60 * SECOND);
+    assert!(matches!(gap, Gap::Slept { .. }) && !continuous);
+    let (gap, _, continuous) = interval_after(|scan, _| scan.time.boot_id = None);
+    assert_eq!((gap, continuous), (Gap::UnknownBoot, false));
+}

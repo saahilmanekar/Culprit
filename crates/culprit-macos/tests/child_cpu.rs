@@ -41,8 +41,7 @@ fn collect(pid: i32) -> Option<f64> {
 #[test]
 fn family_total_matches_macos() {
     let us = process::id() as i32;
-    let cores = thread::available_parallelism().unwrap().get();
-    let mut tracker = ChildCpu::new(cores);
+    let mut tracker = ChildCpu::new();
     // If anything exits during the very first scan, the tracker doesn't trust the second one,
     // so do both before starting the family.
     tracker.update(&scan().unwrap());
@@ -72,7 +71,7 @@ fn family_total_matches_macos() {
         let seconds = (now.time.awake_ns - last.time.awake_ns) as f64 / 1e9;
         let rates = process_rates(&last, &now);
         let found_now = tracker.update(&now);
-        let tree = ProcessTree::new(now.processes.clone());
+        let tree = ProcessTree::new(&now.processes);
         for process in &now.processes {
             let ancestors = tree.ancestors_of(process);
             if ancestors.iter().any(|ancestor| ancestor.id.pid == us) {

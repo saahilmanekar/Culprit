@@ -56,6 +56,12 @@ fn finds_itself() {
     assert_eq!(find(&second, own_pid).unwrap().id, me.id);
 }
 
+#[test]
+fn records_the_core_count() {
+    let expected = number_from("sysctl", &["-n", "hw.logicalcpu"]);
+    assert_eq!(scan().unwrap().core_count.get(), expected);
+}
+
 /// Every process in `ps`, as its PID, parent, user and start time.
 fn list_from_ps() -> HashSet<String> {
     let output = Command::new("ps")

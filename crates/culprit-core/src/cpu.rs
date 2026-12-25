@@ -95,6 +95,7 @@ pub fn core_usage(before: &[CoreTicks], after: &[CoreTicks], gap: Gap) -> Option
 mod tests {
     use super::*;
     use crate::process::{Reading, Source};
+    use std::num::NonZeroU32;
     use std::time::{Duration, SystemTime};
 
     const SECOND: u64 = 1_000_000_000;
@@ -109,6 +110,7 @@ mod tests {
                 boot_id: Some("this boot".to_string()),
             },
             took: Duration::from_millis(5),
+            core_count: NonZeroU32::new(8).unwrap(),
             processes: processes.to_vec(),
             exited_during: Vec::new(),
         }
@@ -247,6 +249,14 @@ mod tests {
         let mut next = scan(104, &[process(1, 2 * SECOND)]);
         next.time.total_ns += 600 * SECOND;
         assert_eq!(rate(&slept, &next), Some(0.5));
+    }
+
+    #[test]
+    fn a_new_core_count_does_not_affect_process_rates() {
+        let before = scan(100, &[process(1, 0)]);
+        let mut after = scan(102, &[process(1, SECOND)]);
+        after.core_count = NonZeroU32::new(6).unwrap();
+        assert_eq!(rate(&before, &after), Some(0.5));
     }
 
     const TWO_SECONDS: Gap = Gap::Awake {
