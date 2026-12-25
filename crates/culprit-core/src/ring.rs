@@ -1,7 +1,9 @@
+use crate::child_cpu::ChildCpu;
 use crate::clock::{Gap, Timestamp, gap};
 use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, Scan};
 use crate::records::{IdentityTable, Record};
+use crate::replay::Replay;
 use crate::system::{CoreTicks, SystemSample};
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -22,7 +24,8 @@ const PIECE: usize = 1024;
 /// The last 10 minutes of scans and system samples, or less if they don't fit in 16 MB.
 ///
 /// The limit covers everything the ring still holds once a call returns: records, names and
-/// paths, gap markers, system samples, and the unused room in its lists. It doesn't cover
+/// paths, gap markers, system samples, what replay starts from, and the unused room in its
+/// lists. It doesn't cover
 /// - the extra memory needed for a moment while a scan is added, when the old data and the new
 ///   scan exist together, or
 /// - anything else in the program, so the whole daemon uses more than this.
@@ -42,6 +45,10 @@ pub struct Ring {
     missed_before: Missed,
     /// When the newest scan or system sample was taken.
     newest_awake_ns: u64,
+    /// The child CPU accounting as it was right after the oldest scan, for replay to start
+    /// from. With no scans left, it's as it was after the last one, so the next one carries on
+    /// from there. `None` if a scan couldn't be rebuilt, because then we don't know it.
+    opening: Option<ChildCpu>,
 }
 
 /// One stored scan.
@@ -90,6 +97,10 @@ pub struct MissedTime {
 }
 
 impl Missed {
+    pub fn is_none(&self) -> bool {
+        self.failed == 0 && self.skipped == 0 && self.too_big == 0
+    }
+
     fn note_time(&mut self, time: &Timestamp) {
         let last = MissedTime {
             awake_ns: time.awake_ns,
@@ -117,7 +128,8 @@ impl Ring {
         Self::with_limit(RETAINED_LIMIT, allocated_size)
     }
 
-    fn with_limit(retained_limit: usize, allocated_size: fn(usize) -> usize) -> Self {
+    /// Like `new`, with a different limit on the memory it keeps, in bytes.
+    pub fn with_limit(retained_limit: usize, allocated_size: fn(usize) -> usize) -> Self {
         let heap_size = HeapSize::new(allocated_size);
         Self {
             retained_limit,
@@ -128,6 +140,7 @@ impl Ring {
             contents_bytes: 0,
             missed_before: Missed::default(),
             newest_awake_ns: 0,
+            opening: Some(ChildCpu::new()),
         }
     }
 
@@ -136,8 +149,10 @@ impl Ring {
     /// A scan that's turned away is counted as missed, and doesn't push anything out.
     pub fn add_scan(&mut self, scan: &Scan) -> Result<(), RingError> {
         // Everything that can go wrong is checked before anything is dropped.
-        let last = self.blocks.back().map(|block| &block.time);
-        if last.is_some_and(|last| !comes_after(last, &scan.time)) {
+        if self
+            .last_scan()
+            .is_some_and(|last| !comes_after(last, &scan.time))
+        {
             // Its time can't be trusted, so it isn't noted.
             self.newest_gap().failed += 1;
             return Err(RingError::WrongTime);
@@ -157,6 +172,11 @@ impl Ring {
             }
         };
 
+        if self.blocks.is_empty()
+            && let Some(opening) = &mut self.opening
+        {
+            opening.update(scan);
+        }
         make_room_for_one(&mut self.blocks);
         self.blocks.push_back(Block {
             number: self.table.newest_scan(),
@@ -206,16 +226,18 @@ impl Ring {
     /// Every scan, oldest first, with the ones missed right after it. They're rebuilt one at a
     /// time, because all of them together would take far more memory than the ring.
     pub fn scans(&self) -> impl Iterator<Item = Result<(Scan, Missed), RecordError>> {
-        self.blocks.iter().map(|block| {
-            let scan = Scan {
-                time: block.time.clone(),
-                took: block.took,
-                core_count: block.core_count,
-                processes: self.table.unpack(block.pieces.iter().flatten())?,
-                exited_during: block.exited_during.to_vec(),
-            };
-            Ok((scan, block.missed_after))
-        })
+        self.blocks
+            .iter()
+            .map(|block| Ok((rebuild(block, &self.table)?, block.missed_after)))
+    }
+
+    /// Works out CPU use again from the scans in the ring. It's exact, unless the ring lost
+    /// track of what to start from.
+    pub fn replay(&self) -> Replay<impl Iterator<Item = Result<(Scan, Missed), RecordError>>> {
+        match &self.opening {
+            Some(opening) => Replay::exact(opening.clone(), self.scans()),
+            None => Replay::cold(self.scans()),
+        }
     }
 
     /// Scans missed before the oldest one in the ring.
@@ -243,6 +265,22 @@ impl Ring {
                 .list::<SystemSample>(self.system_samples.capacity())
             + self.contents_bytes
             + self.table.retained_bytes()
+            + self.opening_bytes()
+    }
+
+    /// Scans missed since the newest one.
+    pub fn missed_since(&self) -> Missed {
+        let newest = self.blocks.back();
+        newest.map_or(self.missed_before, |block| block.missed_after)
+    }
+
+    /// When the last scan was accepted, even if it has left the ring since.
+    fn last_scan(&self) -> Option<&Timestamp> {
+        let opening = self.opening.as_ref();
+        match self.blocks.back() {
+            Some(block) => Some(&block.time),
+            None => opening.and_then(ChildCpu::last_scan),
+        }
     }
 
     /// The marker after the newest scan, where the next miss belongs.
@@ -288,6 +326,17 @@ impl Ring {
         let Some(block) = self.blocks.pop_front() else {
             return;
         };
+        // Move the opening state on first, while everything it needs is still there.
+        if let Some(next) = self.blocks.front()
+            && let Some(opening) = &mut self.opening
+        {
+            match rebuild(next, &self.table) {
+                Ok(scan) => {
+                    opening.update(&scan);
+                }
+                Err(_) => self.opening = None,
+            }
+        }
         self.contents_bytes -= block.contents_bytes;
         self.table.forget_scan(block.number);
 
@@ -334,7 +383,23 @@ impl Ring {
             + self.heap_size.list::<Block>(1)
             + contents_bytes
             + IdentityTable::bytes_for(self.heap_size, &scan.processes)
+            + ChildCpu::bytes_for(self.heap_size, scan)
     }
+
+    fn opening_bytes(&self) -> usize {
+        let opening = self.opening.as_ref();
+        opening.map_or(0, |opening| opening.retained_bytes(self.heap_size))
+    }
+}
+
+fn rebuild(block: &Block, table: &IdentityTable) -> Result<Scan, RecordError> {
+    Ok(Scan {
+        time: block.time.clone(),
+        took: block.took,
+        core_count: block.core_count,
+        processes: table.unpack(block.pieces.iter().flatten())?,
+        exited_during: block.exited_during.to_vec(),
+    })
 }
 
 /// Grows a full list by an eighth. Left alone, it would double.
@@ -358,8 +423,10 @@ fn comes_after(last: &Timestamp, next: &Timestamp) -> bool {
 mod tests {
     use super::*;
     use crate::process::{ProcessSample, Reading, Source};
+    use crate::replay::ReplayKind;
 
     const SECOND: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
 
     fn round_up(bytes: usize) -> usize {
         bytes.next_multiple_of(16)
@@ -374,12 +441,16 @@ mod tests {
         }
     }
 
+    fn reading(value: u64) -> Option<Reading> {
+        Some(Reading {
+            value,
+            source: Source::PidRusage,
+        })
+    }
+
     /// `number` is never repeated, so it works as a start time too.
     fn process(number: u64) -> ProcessSample {
-        let reading = Some(Reading {
-            value: number,
-            source: Source::PidRusage,
-        });
+        let reading = reading(number);
         ProcessSample {
             id: ProcessId {
                 pid: (number % 99_999) as i32,
@@ -455,6 +526,27 @@ mod tests {
         let samples = ring.system_samples.iter();
         let samples: usize = samples.map(|s| ring.contents_of_sample(s)).sum();
         assert_eq!(ring.contents_bytes, blocks + samples);
+    }
+
+    /// Fake processes with children that come and go, and counters that keep rising.
+    fn family(turn: u64) -> Scan {
+        let mut scan = scan(100 + turn * 2, [1, 2]);
+        for child in 0..6 {
+            // Each one lives for a few scans.
+            let born = (turn + child) / 4 * 10 + child + 10;
+            let mut process = process(born);
+            process.parent_pid = 1 + (child % 2) as i32;
+            process.cpu_ns = reading(turn * 7 * MS);
+            process.children_cpu_ns = (turn % 5 != 3).then(|| reading(0)).flatten();
+            scan.processes.push(process);
+        }
+        for parent in &mut scan.processes[..2] {
+            parent.children_cpu_ns = reading(turn * 40 * MS);
+        }
+        if turn % 6 == 5 {
+            scan.exited_during.push(scan.processes.pop().unwrap().id);
+        }
+        scan
     }
 
     #[test]
@@ -645,11 +737,13 @@ mod tests {
         for (limit, fits) in [(needed, true), (needed - 1, false)] {
             ring = Ring::with_limit(limit, round_up);
             for seconds in 100..110 {
-                ring.add_scan(&scan(seconds, 0..100)).unwrap();
+                let first = seconds * 1_000;
+                ring.add_scan(&scan(seconds, first..first + 900)).unwrap();
                 ring.add_system_sample(system_sample(seconds)).unwrap();
             }
+            let before = stored(&ring);
             assert_eq!(ring.add_scan(&big).is_ok(), fits);
-            assert_eq!(ring.blocks.len(), if fits { 1 } else { 10 });
+            assert_eq!(stored(&ring), if fits { vec![big.clone()] } else { before });
             check(&ring);
         }
     }
@@ -701,5 +795,62 @@ mod tests {
             ring.add_system_sample(system_sample(399)),
             Err(RingError::WrongTime)
         );
+    }
+
+    #[test]
+    fn opening_state_matches_every_scan_up_to_the_oldest() {
+        let mut ring = Ring::with_limit(20_000, round_up);
+        let mut accepted = Vec::new();
+        for turn in 0..300 {
+            let scan = family(turn);
+            ring.add_scan(&scan).unwrap();
+            accepted.push(scan);
+            check(&ring);
+
+            let mut fed = ChildCpu::new();
+            for scan in &accepted[..=accepted.len() - ring.blocks.len()] {
+                fed.update(scan);
+            }
+            assert_eq!(ring.opening.as_ref(), Some(&fed));
+        }
+        assert!((5..100).contains(&ring.blocks.len()));
+    }
+
+    #[test]
+    fn an_empty_ring_keeps_its_opening_state() {
+        let mut ring = Ring::with_limit(40_000, round_up);
+        ring.add_scan(&scan(100, 0..100)).unwrap();
+        for seconds in (102..1_000).step_by(2) {
+            ring.add_system_sample(system_sample(seconds)).unwrap();
+            check(&ring);
+        }
+        assert!(ring.blocks.is_empty());
+        let mut fed = ChildCpu::new();
+        fed.update(&scan(100, 0..100));
+        assert_eq!(ring.opening.as_ref(), Some(&fed));
+        assert!(ring.opening_bytes() > 100 * size_of::<ProcessId>());
+
+        // It still knows when the last scan was, and that it's from this boot.
+        let mut restarted = scan(1_002, [1]);
+        restarted.time.boot_id = Some("another boot".to_string());
+        for wrong in [scan(99, [1]), scan(100, [1]), restarted] {
+            assert_eq!(ring.add_scan(&wrong), Err(RingError::WrongTime));
+        }
+        assert_eq!(ring.opening.as_ref(), Some(&fed));
+
+        let next = scan(1_002, 50..150);
+        ring.add_scan(&next).unwrap();
+        fed.update(&next);
+        assert_eq!(ring.opening, Some(fed));
+        check(&ring);
+    }
+
+    #[test]
+    fn without_its_opening_state_a_replay_is_cold() {
+        let mut ring = Ring::new(round_up);
+        ring.add_scan(&scan(100, [1])).unwrap();
+        assert_eq!(ring.replay().kind(), ReplayKind::Exact);
+        ring.opening = None;
+        assert_eq!(ring.replay().kind(), ReplayKind::Cold);
     }
 }

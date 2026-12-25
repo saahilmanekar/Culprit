@@ -1,5 +1,6 @@
 use crate::clock::{Gap, Timestamp, gap};
 use crate::cpu::started_after;
+use crate::heap_size::HeapSize;
 use crate::lineage::ProcessTree;
 use crate::process::{ProcessId, ProcessSample, Scan};
 use std::collections::{HashMap, HashSet};
@@ -36,7 +37,7 @@ pub enum FoundCpu {
 ///   than the Mac could have done.
 /// - When a parent exits before its child, the last of the child's CPU is lost.
 /// - When a coding agent exits, the last of its CPU goes to whatever started it.
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChildCpu {
     last_scan: Option<Timestamp>,
     /// From the last scan.
@@ -46,6 +47,7 @@ pub struct ChildCpu {
 }
 
 /// The CPU of one process that we've already dealt with.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Tally {
     parent: Option<ProcessId>,
     /// The part of the process's own counters we've dealt with. `None` until we can read it.
@@ -61,7 +63,7 @@ struct Tally {
     doubtful: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Counters {
     own_ns: u64,
     children_ns: u64,
@@ -104,7 +106,7 @@ impl ChildCpu {
         // possible in between.
         if !comparable || self.core_count != Some(scan.core_count) {
             self.last_scan = None;
-            self.tallies.clear();
+            self.tallies = HashMap::new();
         }
 
         self.hand_over_exited(scan);
@@ -120,6 +122,24 @@ impl ChildCpu {
         self.last_scan = Some(scan.time.clone());
         self.core_count = Some(scan.core_count);
         found
+    }
+
+    /// When the last scan was taken.
+    pub(crate) fn last_scan(&self) -> Option<&Timestamp> {
+        self.last_scan.as_ref()
+    }
+
+    pub(crate) fn retained_bytes(&self, heap_size: HeapSize) -> usize {
+        let boot_id = self.last_scan.as_ref().and_then(|t| t.boot_id.as_deref());
+        heap_size.map::<ProcessId, Tally>(self.tallies.capacity())
+            + heap_size.text(boot_id.unwrap_or(""))
+    }
+
+    /// The most this could keep right after taking in a scan.
+    pub(crate) fn bytes_for(heap_size: HeapSize, scan: &Scan) -> usize {
+        // Processes that exited during the scan can still have a tally.
+        heap_size.map::<ProcessId, Tally>(scan.processes.len() + scan.exited_during.len())
+            + heap_size.text(scan.time.boot_id.as_deref().unwrap_or(""))
     }
 
     /// Adds the tally of every process that's gone to the closest ancestor that's still here.
@@ -148,8 +168,12 @@ impl ChildCpu {
             tally.waiting_ns = tally.waiting_ns.zip(total_ns).map(|(a, b)| a + b);
             tally.since_awake_ns = tally.since_awake_ns.min(since_awake_ns);
         }
-        for id in gone {
-            self.tallies.remove(&id);
+        if !gone.is_empty() {
+            // Removing them would leave the map with room it doesn't report, and its memory
+            // counts toward the ring's limit. A new one is exactly as big as it says.
+            let tallies = std::mem::take(&mut self.tallies).into_iter();
+            let kept: Vec<_> = tallies.filter(|(id, _)| present.contains(id)).collect();
+            self.tallies = kept.into_iter().collect();
         }
     }
 
