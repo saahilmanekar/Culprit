@@ -1,6 +1,6 @@
+use crate::groups::{Group, ProcessGroups};
 use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, ProcessSample, Reading, Source};
-use crate::sessions::SessionRoots;
 use std::collections::HashMap;
 
 /// One process in one scan, packed small enough to keep 10 minutes of them in memory.
@@ -42,14 +42,15 @@ struct Entry {
     user_id: u32,
     name: Box<str>,
     path: Option<Box<str>>,
-    /// Its session's root. The root may be long gone, so this can't be an entry number.
-    session: Option<ProcessId>,
+    /// `None` if the scan came without one. It names a session by its root's full ID, because
+    /// the root may be long gone. The text is never shared with anything outside the table.
+    group: Option<Group>,
     /// The newest scan that used it.
     last_scan: u64,
 }
 
 impl Entry {
-    fn new(number: u32, process: &ProcessSample, session: Option<ProcessId>, scan: u64) -> Self {
+    fn new(number: u32, process: &ProcessSample, group: Option<&Group>, scan: u64) -> Self {
         Self {
             number,
             id: process.id,
@@ -58,19 +59,28 @@ impl Entry {
             user_id: process.user_id,
             name: process.name.as_str().into(),
             path: process.path.as_deref().map(Into::into),
-            session,
+            group: group.map(Group::unshared),
             last_scan: scan,
         }
     }
 
-    fn still_describes(&self, process: &ProcessSample, session: Option<ProcessId>) -> bool {
+    fn still_describes(&self, process: &ProcessSample, group: Option<&Group>) -> bool {
         self.id == process.id
             && self.started_awake_ns == process.started_awake_ns
             && self.parent_pid == process.parent_pid
             && self.user_id == process.user_id
             && *self.name == *process.name
             && self.path.as_deref() == process.path.as_deref()
-            && self.session == session
+            && self.group.as_ref() == group
+    }
+
+    fn text_bytes(&self, heap_size: HeapSize) -> usize {
+        text_bytes(
+            heap_size,
+            &self.name,
+            self.path.as_deref(),
+            self.group.as_ref(),
+        )
     }
 }
 
@@ -89,7 +99,7 @@ pub struct IdentityTable {
     /// How many scans have been packed so far, which is also the newest one's number.
     newest_scan: u64,
     heap_size: HeapSize,
-    /// Memory used by the names and paths.
+    /// Memory used by the names, paths and app names in the entries.
     text_bytes: usize,
 }
 
@@ -109,7 +119,7 @@ impl IdentityTable {
     pub fn pack(
         &mut self,
         processes: &[ProcessSample],
-        sessions: &SessionRoots,
+        groups: &ProcessGroups,
     ) -> Result<Vec<Record>, RecordError> {
         let mut records = Vec::with_capacity(processes.len());
         let mut current = HashMap::with_capacity(processes.len());
@@ -118,14 +128,14 @@ impl IdentityTable {
         let scan = self.newest_scan + 1;
 
         for process in processes {
-            let session = sessions.get(&process.id).copied();
+            let group = groups.get(&process.id);
             let number = match self.current_entry(process.id) {
-                Some(entry) if entry.still_describes(process, session) => entry.number,
+                Some(entry) if entry.still_describes(process, group) => entry.number,
                 _ => {
                     last_number = last_number
                         .checked_add(1)
                         .ok_or(RecordError::OutOfEntryNumbers)?;
-                    added.push(Entry::new(last_number, process, session, scan));
+                    added.push(Entry::new(last_number, process, group, scan));
                     last_number
                 }
             };
@@ -140,7 +150,7 @@ impl IdentityTable {
             self.entries.reserve_exact(room - self.entries.len());
         }
         for entry in added {
-            self.text_bytes += text_bytes(self.heap_size, &entry.name, entry.path.as_deref());
+            self.text_bytes += entry.text_bytes(self.heap_size);
             self.entries.push(entry);
         }
         for record in &records {
@@ -163,7 +173,7 @@ impl IdentityTable {
         self.entries.retain(|entry| {
             let keep = entry.last_scan > scan;
             if !keep {
-                self.text_bytes -= text_bytes(self.heap_size, &entry.name, entry.path.as_deref());
+                self.text_bytes -= entry.text_bytes(self.heap_size);
             }
             keep
         });
@@ -187,10 +197,14 @@ impl IdentityTable {
     }
 
     /// How much the table would keep if these processes were all it held.
-    pub fn bytes_for(heap_size: HeapSize, processes: &[ProcessSample]) -> usize {
+    pub fn bytes_for(
+        heap_size: HeapSize,
+        processes: &[ProcessSample],
+        groups: &ProcessGroups,
+    ) -> usize {
         let text = processes
             .iter()
-            .map(|p| text_bytes(heap_size, &p.name, p.path.as_deref()));
+            .map(|p| text_bytes(heap_size, &p.name, p.path.as_deref(), groups.get(&p.id)));
         heap_size.list::<Entry>(processes.len())
             + heap_size.map::<ProcessId, u32>(processes.len())
             + text.sum::<usize>()
@@ -207,19 +221,19 @@ impl IdentityTable {
             .collect()
     }
 
-    /// The session each of these records had when it was packed.
-    pub fn sessions<'a>(
+    /// The group each of these records had when it was packed.
+    pub fn groups<'a>(
         &self,
         records: impl IntoIterator<Item = &'a Record>,
-    ) -> Result<SessionRoots, RecordError> {
-        let mut sessions = SessionRoots::new();
+    ) -> Result<ProcessGroups, RecordError> {
+        let mut groups = ProcessGroups::new();
         for record in records {
             let entry = self.entry_of(record)?;
-            if let Some(root) = entry.session {
-                sessions.insert(entry.id, root);
+            if let Some(group) = &entry.group {
+                groups.insert(entry.id, group.clone());
             }
         }
-        Ok(sessions)
+        Ok(groups)
     }
 
     fn unpack_one(&self, record: &Record) -> Result<ProcessSample, RecordError> {
@@ -267,15 +281,18 @@ impl IdentityTable {
     pub fn is_tidy<'a>(&self, records: impl Iterator<Item = &'a Record>) -> bool {
         let used: std::collections::BTreeSet<_> = records.map(|record| record.entry).collect();
         let text = self.entries.iter();
-        let text = text.map(|e| text_bytes(self.heap_size, &e.name, e.path.as_deref()));
+        let text = text.map(|entry| entry.text_bytes(self.heap_size));
         used.into_iter()
             .eq(self.entries.iter().map(|entry| entry.number))
             && text.sum::<usize>() == self.text_bytes
     }
 }
 
-fn text_bytes(heap_size: HeapSize, name: &str, path: Option<&str>) -> usize {
-    heap_size.text(name) + path.map_or(0, |path| heap_size.text(path))
+fn text_bytes(heap_size: HeapSize, name: &str, path: Option<&str>, group: Option<&Group>) -> usize {
+    let group = group.and_then(Group::text);
+    heap_size.text(name)
+        + path.map_or(0, |path| heap_size.text(path))
+        + group.map_or(0, |text| heap_size.shared_text(text))
 }
 
 fn record_of(process: &ProcessSample, entry: u32) -> Record {
@@ -336,12 +353,12 @@ mod tests {
         })
     }
 
-    /// Without any sessions.
+    /// Without any groups.
     fn pack(
         table: &mut IdentityTable,
         processes: &[ProcessSample],
     ) -> Result<Vec<Record>, RecordError> {
-        table.pack(processes, &SessionRoots::new())
+        table.pack(processes, &ProcessGroups::new())
     }
 
     fn table() -> IdentityTable {

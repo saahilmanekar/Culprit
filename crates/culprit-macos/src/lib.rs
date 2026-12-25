@@ -2,6 +2,7 @@
 //! macOS directly.
 
 pub mod allocation;
+pub mod apps;
 pub mod clock;
 pub mod process;
 pub mod system;

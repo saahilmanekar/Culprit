@@ -3,10 +3,12 @@
 mod common;
 
 use common::Helper;
+use culprit_core::groups::{Group, ProcessGroups};
 use culprit_core::history::History;
 use culprit_core::lineage::ProcessTree;
 use culprit_core::process::{ProcessId, Scan};
 use culprit_macos::allocation::allocated_size;
+use culprit_macos::apps::bundle_id;
 use culprit_macos::process::scan;
 use std::process::{self, Command};
 use std::time::Duration;
@@ -33,6 +35,15 @@ fn scan_since(agent: i32) -> Scan {
     scan
 }
 
+/// The PID of the agent whose session a process is in.
+fn session_root(groups: &ProcessGroups, process: ProcessId) -> Option<i32> {
+    let Group::Session(session) = &groups[&process] else {
+        return None;
+    };
+    assert_eq!(session.agent.name(), "claude");
+    Some(session.root.pid)
+}
+
 #[test]
 fn a_real_session_outlives_its_agent() {
     // Agents are recognised by their path, so this test program pretends to be one.
@@ -47,18 +58,18 @@ fn a_real_session_outlives_its_agent() {
     );
     let agent_pid = agent.child.id() as i32;
 
-    let mut history = History::new(allocated_size);
+    let mut history = History::new(allocated_size, bundle_id);
     let mut live = Vec::new();
     let mut shell: Option<ProcessId> = None;
     for _ in 0..100 {
         thread::sleep(Duration::from_millis(50));
         let scan = scan_since(agent_pid);
-        let found = history.add_scan(scan.clone()).unwrap().sessions;
+        let found = history.add_scan(scan.clone()).unwrap().groups;
         live.push(found.clone());
         let child = scan.processes.iter().find(|p| p.parent_pid == agent_pid);
-        shell = child.map(|p| p.id).filter(|id| found.contains_key(id));
-        if let Some(shell) = &shell {
-            assert_eq!(found[shell].pid, agent_pid);
+        shell = child.map(|p| p.id);
+        if let Some(shell) = shell {
+            assert_eq!(session_root(&found, shell), Some(agent_pid));
             break;
         }
     }
@@ -73,15 +84,15 @@ fn a_real_session_outlives_its_agent() {
         // As if they were a minute apart, so every scan with the agent running gets too old.
         scan.time.awake_ns += minutes * 60_000_000_000;
         scan.time.total_ns += minutes * 60_000_000_000;
-        let found = history.add_scan(scan.clone()).unwrap().sessions;
+        let found = history.add_scan(scan.clone()).unwrap().groups;
         live.push(found.clone());
         let tree = ProcessTree::new(&scan.processes);
         let left = scan.processes.iter().find(|p| p.id == shell).unwrap();
         assert_ne!(left.parent_pid, agent_pid);
         assert_eq!(tree.session_root_of(left), None);
-        assert_eq!(found[&shell].pid, agent_pid);
+        assert_eq!(session_root(&found, shell), Some(agent_pid));
         for child in scan.processes.iter().filter(|p| p.parent_pid == shell.pid) {
-            assert_eq!(found[&child.id].pid, agent_pid);
+            assert_eq!(session_root(&found, child.id), Some(agent_pid));
             newer += 1;
         }
     }
@@ -91,7 +102,7 @@ fn a_real_session_outlives_its_agent() {
     let stored: Vec<_> = history.ring().scans().map(Result::unwrap).collect();
     let dropped = live.len() - stored.len();
     assert_eq!(stored.len(), 10, "only the ones after the agent exited");
-    assert!(stored.iter().map(|s| &s.sessions).eq(&live[dropped..]));
-    let replayed = history.ring().replay().map(|r| r.unwrap().sessions);
+    assert!(stored.iter().map(|s| &s.groups).eq(&live[dropped..]));
+    let replayed = history.ring().replay().map(|r| r.unwrap().groups);
     assert!(replayed.eq(live[dropped + 1..].iter().cloned()));
 }

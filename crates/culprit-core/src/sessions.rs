@@ -1,11 +1,17 @@
-use crate::agents::is_agent;
+use crate::agents::{Agent, agent_of};
 use crate::clock::{Gap, Timestamp, gap};
 use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, Scan};
 use std::collections::{HashMap, HashSet};
 
-/// The session root of every process that has one.
-pub type SessionRoots = HashMap<ProcessId, ProcessId>;
+/// A coding-agent session, named after the agent that started it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Session {
+    pub root: ProcessId,
+    /// What the root was running when the session started. Every member carries it, so it's
+    /// still known once the root is gone.
+    pub agent: Agent,
+}
 
 /// Remembers which coding-agent session each process belongs to.
 ///
@@ -30,7 +36,7 @@ pub struct Sessions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Known {
     id: ProcessId,
-    session: Option<ProcessId>,
+    session: Option<Session>,
     /// True from the first time we saw it run an agent.
     was_agent: bool,
     /// The last scan didn't have it.
@@ -38,7 +44,13 @@ struct Known {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Root {
+struct Root {
+    agent: Agent,
+    state: RootState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootState {
     Running,
     /// Missing from one scan, which could just be a bad scan.
     Missing,
@@ -53,12 +65,12 @@ impl Sessions {
         Self::default()
     }
 
-    /// Works out the sessions in the next scan, and what to remember after it.
+    /// What to remember after the next scan, including the sessions in it.
     ///
     /// This one doesn't change, so a scan that gets rejected can't leave anything behind. The
     /// new one is only as big as it needs to be, even right after a lot of processes exited.
     #[must_use]
-    pub fn advance(&self, scan: &Scan) -> (Self, SessionRoots) {
+    pub fn advance(&self, scan: &Scan) -> Self {
         let gap = self.last_scan.as_ref().map(|last| gap(last, &scan.time));
         if !matches!(gap, None | Some(Gap::Awake { .. } | Gap::Slept { .. })) {
             return Self::new().advance(scan);
@@ -75,7 +87,7 @@ impl Sessions {
         let mut roots: HashMap<_, _> = self
             .roots
             .iter()
-            .map(|(id, state)| (*id, state.after(*id, &listed)))
+            .map(|(id, root)| (*id, root.after(*id, &listed)))
             .collect();
 
         // Anything missing for the second time in a row is left out.
@@ -96,7 +108,6 @@ impl Sessions {
         // Parents first, so their session is known by the time we get to their children.
         let mut processes: Vec<_> = scan.processes.iter().collect();
         processes.sort_by_key(|process| process.id.started_at_us);
-        let mut sessions = SessionRoots::new();
         for process in processes {
             let id = process.id;
             let before = self.known.get(&id.pid).filter(|before| before.id == id);
@@ -110,38 +121,49 @@ impl Sessions {
                 parent.session.filter(|_| is_older)
             });
 
-            let is_new_agent = !was_agent && is_agent(process);
-            let can_start = inherited.is_none_or(|root| roots[&root] == Root::Finished);
-            let is_root = roots.contains_key(&id) || (is_new_agent && can_start);
-            let session = if is_root {
-                roots.entry(id).or_insert(Root::Running);
-                Some(id)
-            } else {
-                inherited
+            let new_agent = agent_of(process).filter(|_| !was_agent);
+            let can_start =
+                inherited.is_none_or(|session| roots[&session.root].state == RootState::Finished);
+            if let Some(agent) = new_agent.filter(|_| can_start) {
+                let state = RootState::Running;
+                roots.entry(id).or_insert(Root { agent, state });
+            }
+            let session = match roots.get(&id) {
+                Some(Root { agent, .. }) => Some(Session {
+                    root: id,
+                    agent: *agent,
+                }),
+                None => inherited,
             };
 
-            if let Some(root) = session {
-                sessions.insert(id, root);
-            }
             let now = Known {
                 id,
                 session,
-                was_agent: was_agent || is_new_agent,
+                was_agent: was_agent || new_agent.is_some(),
                 missing: false,
             };
             known.insert(id.pid, now);
         }
 
-        let in_use: HashSet<_> = known.values().filter_map(|known| known.session).collect();
-        let next = Self {
+        let in_use: HashSet<_> = known
+            .values()
+            .filter_map(|known| known.session)
+            .map(|session| session.root)
+            .collect();
+        Self {
             last_scan: Some(scan.time.clone()),
             known,
             roots: roots
                 .into_iter()
                 .filter(|(root, _)| in_use.contains(root))
                 .collect(),
-        };
-        (next, sessions)
+        }
+    }
+
+    /// The session of a process in the last two scans.
+    pub fn session_of(&self, process: ProcessId) -> Option<Session> {
+        let known = self.known.get(&process.pid)?;
+        known.session.filter(|_| known.id == process)
     }
 
     /// Finds a parent that exited during the scan, after its child was listed.
@@ -165,12 +187,13 @@ impl Sessions {
 impl Root {
     /// What we think of a root after the next scan.
     fn after(self, root: ProcessId, listed: &Listed) -> Self {
-        match listed.get(&root.pid) {
-            Some((id, running)) if *id == root && *running => Self::Running,
-            Some(_) => Self::Finished,
-            None if self == Self::Running => Self::Missing,
-            None => Self::Finished,
-        }
+        let state = match listed.get(&root.pid) {
+            Some((id, running)) if *id == root && *running => RootState::Running,
+            Some(_) => RootState::Finished,
+            None if self.state == RootState::Running => RootState::Missing,
+            None => RootState::Finished,
+        };
+        Self { state, ..self }
     }
 }
 
@@ -180,6 +203,9 @@ mod tests {
     use crate::process::ProcessSample;
     use std::num::NonZeroU32;
     use std::time::{Duration, SystemTime};
+
+    /// The session root of every process that has one.
+    type SessionRoots = HashMap<ProcessId, ProcessId>;
 
     const CLAUDE: &str = "/opt/homebrew/bin/claude";
     const ZSH: &str = "/bin/zsh";
@@ -256,15 +282,16 @@ mod tests {
         ) -> SessionRoots {
             self.time.awake_ns += 2_000_000_000;
             self.time.total_ns += 2_000_000_000;
-            let (next, sessions) = self.sessions.advance(&Scan {
+            self.sessions = self.sessions.advance(&Scan {
                 time: self.time.clone(),
                 took: Duration::from_millis(5),
                 core_count: NonZeroU32::new(8).unwrap(),
                 processes: processes.to_vec(),
                 exited_during: exited_during.to_vec(),
             });
-            self.sessions = next;
-            sessions
+            let ids = processes.iter().map(|process| process.id);
+            ids.filter_map(|id| Some((id, self.sessions.session_of(id)?.root)))
+                .collect()
         }
     }
 
@@ -471,6 +498,38 @@ mod tests {
         let sessions = feed.scan(&[claude(), shell(), new_agent()]);
         assert_eq!(sessions[&shell().id], claude().id);
         assert_eq!(sessions[&new_agent().id], new_agent().id);
+    }
+
+    #[test]
+    fn a_session_keeps_the_agent_that_started_it() {
+        let codex = |parent| process("/opt/homebrew/bin/codex", 60, parent, 100);
+        let agent_of = |feed: &Feed, process: &ProcessSample| {
+            let session = feed.sessions.session_of(process.id).unwrap();
+            assert_eq!(session.root, codex(1).id);
+            session.agent.name()
+        };
+        let mut feed = Feed::new();
+        feed.scan(&[codex(1), shell(), new_agent()]);
+        for process in [codex(1), shell(), new_agent()] {
+            assert_eq!(agent_of(&feed, &process), "codex");
+        }
+
+        // The root runs another agent, goes away, and comes back.
+        feed.scan(&[claude(), shell(), new_agent()]);
+        assert_eq!(agent_of(&feed, &claude()), "codex");
+        for _ in 0..5 {
+            feed.scan(&[leftover_shell(), new_agent()]);
+            assert_eq!(agent_of(&feed, &shell()), "codex");
+            assert_eq!(agent_of(&feed, &new_agent()), "codex");
+        }
+        feed.scan(&[claude(), leftover_shell()]);
+        assert_eq!(agent_of(&feed, &claude()), "codex");
+
+        // A newer process in the session has the shell's PID now.
+        let reused_pid = process(ZSH, 70, 60, 5_000);
+        feed.scan(&[claude(), reused_pid.clone()]);
+        assert_eq!(agent_of(&feed, &reused_pid), "codex");
+        assert_eq!(feed.sessions.session_of(shell().id), None);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use crate::child_cpu::{ChildCpu, FoundCpu};
 use crate::clock::Timestamp;
+use crate::groups::ProcessGroups;
 use crate::process::{ProcessId, Scan};
 use crate::ring::{RecordError, StoredScan};
-use crate::sessions::SessionRoots;
 use crate::usage::{Usage, measure};
 use std::collections::HashSet;
 
@@ -23,8 +23,8 @@ pub enum ReplayKind {
 pub struct Replayed {
     pub scan: Scan,
     /// What live said at the time. A replay never works them out again, because the scans it
-    /// has may not show who started whom.
-    pub sessions: SessionRoots,
+    /// has may not show who started whom, and an app may have been moved or deleted since.
+    pub groups: ProcessGroups,
     pub usage: Usage,
 }
 
@@ -111,7 +111,7 @@ impl<I: Iterator<Item = Result<StoredScan, RecordError>>> Replay<I> {
         self.before = Some(now.clone());
         Ok(Some(Replayed {
             scan: now.scan,
-            sessions: now.sessions,
+            groups: now.groups,
             usage,
         }))
     }
@@ -184,7 +184,7 @@ mod tests {
     fn stored(scan: Scan) -> Result<StoredScan, RecordError> {
         Ok(StoredScan {
             scan,
-            sessions: SessionRoots::new(),
+            groups: ProcessGroups::new(),
             missed_after: Missed::default(),
         })
     }

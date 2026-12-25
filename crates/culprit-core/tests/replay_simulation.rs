@@ -6,6 +6,7 @@ mod common;
 use common::{MS, Trouble, World};
 use culprit_core::child_cpu::FoundCpu;
 use culprit_core::clock::Gap;
+use culprit_core::groups::{Group, Groups};
 use culprit_core::history::{Added, History};
 use culprit_core::process::Scan;
 use culprit_core::replay::{Replay, ReplayKind, Replayed};
@@ -22,6 +23,10 @@ type Live = Vec<(Scan, Added)>;
 
 fn round_up(bytes: usize) -> usize {
     bytes.next_multiple_of(16)
+}
+
+fn bundle_id(folder: &str) -> Option<String> {
+    (folder == "/Applications/Some.app").then(|| "com.example.some".to_string())
 }
 
 fn kinds_of_trouble() -> [(&'static str, Trouble); 8] {
@@ -87,13 +92,13 @@ fn assert_same(history: &History, live: &Live, name: &str) {
     for (stored, (scan, added)) in history.ring().scans().zip(expected) {
         let stored = stored.unwrap();
         assert_eq!(&stored.scan, scan, "{name}");
-        assert_eq!(stored.sessions, added.sessions, "{name}");
+        assert_eq!(stored.groups, added.groups, "{name}");
     }
     // The first scan in the ring only gets a starting point, not a result.
     assert_eq!(replayed.len(), kept - 1);
     for (replayed, (scan, added)) in replayed.iter().zip(&expected[1..]) {
         assert_eq!(&replayed.scan, scan, "{name}");
-        assert_eq!(replayed.sessions, added.sessions, "{name}");
+        assert_eq!(replayed.groups, added.groups, "{name}");
         assert_eq!(Some(&replayed.usage), added.usage.as_ref(), "{name}");
     }
 }
@@ -103,13 +108,15 @@ fn assert_same(history: &History, live: &Live, name: &str) {
 #[test]
 fn exact_replay_matches_live() {
     let (mut dropped, mut rejected, mut found, mut outlived) = (0, 0, 0, 0);
+    let mut kinds = [0; 4];
     for (name, trouble) in kinds_of_trouble() {
         for seed in 0..8 {
             let mut world = World::new(seed, trouble);
-            let mut history = History::with_limit(25_000 + seed as usize * 8_000, round_up);
+            let mut history =
+                History::with_limit(25_000 + seed as usize * 8_000, round_up, bundle_id);
             let mut live: Live = Vec::new();
             // Only told about accepted scans, so it shows if a rejected one changed anything.
-            let mut sessions = Sessions::new();
+            let (mut sessions, mut groups) = (Sessions::new(), Groups::new());
             let mut cores = 1_000;
             for _ in 0..60 {
                 for _ in 0..[20, 20, 20, 100][world.random.below(4) as usize] {
@@ -162,10 +169,20 @@ fn exact_replay_matches_live() {
                 }
 
                 let added = history.add_scan(scan.clone()).unwrap();
-                let (next, expected) = sessions.advance(&scan);
-                sessions = next;
-                assert_eq!(added.sessions, expected, "{name}");
+                sessions = sessions.advance(&scan);
+                let (next, expected) = groups.advance(&scan, &sessions, &bundle_id);
+                groups = next;
+                assert_eq!(added.groups, expected, "{name}");
                 assert_eq!(history.sessions(), &sessions, "{name}");
+                assert_eq!(history.groups(), &groups, "{name}");
+                for group in expected.values() {
+                    kinds[match group {
+                        Group::Session(_) => 0,
+                        Group::App(_) => 1,
+                        Group::System => 2,
+                        Group::Single(_) => 3,
+                    }] += 1;
+                }
 
                 assert_eq!(added.usage.is_none(), live.is_empty());
                 let results = added
@@ -181,7 +198,11 @@ fn exact_replay_matches_live() {
                     let mut processes = kept.iter().flat_map(|(scan, _)| &scan.processes);
                     processes.any(|process| process.id == id)
                 };
-                let roots: HashSet<_> = expected.into_values().collect();
+                let roots = expected.into_values().filter_map(|group| match group {
+                    Group::Session(session) => Some(session.root),
+                    _ => None,
+                });
+                let roots: HashSet<_> = roots.collect();
                 outlived += roots.into_iter().filter(|root| !still_there(*root)).count();
             }
             dropped += live.len() - history.ring().scans().count();
@@ -189,8 +210,10 @@ fn exact_replay_matches_live() {
     }
     println!(
         "{dropped} scans dropped, {rejected} rejected, {found} child CPU results compared, \
-         {outlived} sessions seen after their agent left the ring"
+         {outlived} sessions seen after their agent left the ring, \
+         {kinds:?} processes in sessions, apps, the system and alone"
     );
+    assert!(kinds.iter().all(|count| *count > 1_000));
     assert!(dropped > 500 && rejected > 100 && found > 10_000 && outlived > 10);
 }
 
@@ -209,7 +232,7 @@ fn system_sample(scan: &Scan) -> SystemSample {
 fn replay_matches_after_the_ring_empties() {
     for (name, trouble) in kinds_of_trouble() {
         let mut world = World::new(3, trouble);
-        let mut history = History::new(round_up);
+        let mut history = History::new(round_up, bundle_id);
         let mut live: Live = Vec::new();
         for turn in 0..30 {
             for _ in 0..20 {
@@ -248,7 +271,7 @@ fn cold_replay_only_credits_processes_that_started_later() {
     for (name, trouble) in kinds_of_trouble() {
         for seed in 0..8 {
             let mut world = World::new(seed, trouble);
-            let mut history = History::new(round_up);
+            let mut history = History::new(round_up, bundle_id);
             let mut live: Live = Vec::new();
             for _ in 0..60 {
                 for _ in 0..20 {
@@ -268,12 +291,12 @@ fn cold_replay_only_credits_processes_that_started_later() {
                 for (replayed, (live_scan, added)) in replayed.iter().zip(&live[start + 1..]) {
                     let Replayed {
                         scan,
-                        sessions,
+                        groups,
                         usage,
                     } = replayed;
                     let expected = added.usage.as_ref().unwrap();
                     assert_eq!(scan, live_scan, "{name}");
-                    assert_eq!(sessions, &added.sessions, "{name}");
+                    assert_eq!(groups, &added.groups, "{name}");
                     assert_eq!(usage.interval, expected.interval, "{name}");
                     assert_eq!(usage.average_cores, expected.average_cores, "{name}");
                     for process in &scan.processes {
@@ -300,7 +323,7 @@ fn cold_replay_only_credits_processes_that_started_later() {
 /// What live and a replay say about the time between two scans.
 fn interval_after(change: impl Fn(&mut Scan, &mut History)) -> (Gap, Missed, bool) {
     let mut world = World::new(1, Trouble::default());
-    let mut history = History::new(round_up);
+    let mut history = History::new(round_up, bundle_id);
     history.add_scan(world.scan()).unwrap();
     world.awake_ns += 2 * SECOND;
     let mut next = world.scan();

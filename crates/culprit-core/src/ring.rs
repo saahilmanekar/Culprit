@@ -1,10 +1,10 @@
 use crate::child_cpu::ChildCpu;
 use crate::clock::{Gap, Timestamp, gap};
+use crate::groups::ProcessGroups;
 use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, Scan};
 use crate::records::{IdentityTable, Record};
 use crate::replay::Replay;
-use crate::sessions::SessionRoots;
 use crate::system::{CoreTicks, SystemSample};
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -72,7 +72,7 @@ struct Block {
 pub struct StoredScan {
     pub scan: Scan,
     /// As they were worked out when the scan was stored, never again from the scan itself.
-    pub sessions: SessionRoots,
+    pub groups: ProcessGroups,
     pub missed_after: Missed,
 }
 
@@ -154,10 +154,10 @@ impl Ring {
         }
     }
 
-    /// Stores a scan and the sessions in it, dropping the oldest ones if there's no room.
+    /// Stores a scan and the groups in it, dropping the oldest ones if there's no room.
     ///
     /// A scan that's turned away is counted as missed, and doesn't push anything out.
-    pub fn add_scan(&mut self, scan: &Scan, sessions: &SessionRoots) -> Result<(), RingError> {
+    pub fn add_scan(&mut self, scan: &Scan, groups: &ProcessGroups) -> Result<(), RingError> {
         // Everything that can go wrong is checked before anything is dropped.
         if self
             .last_scan()
@@ -168,13 +168,13 @@ impl Ring {
             return Err(RingError::WrongTime);
         }
         let contents_bytes = self.contents_of(scan);
-        if self.bytes_alone(scan, contents_bytes) > self.retained_limit {
+        if self.bytes_alone(scan, groups, contents_bytes) > self.retained_limit {
             let missed = self.newest_gap();
             missed.too_big += 1;
             missed.note_time(&scan.time);
             return Err(RingError::TooBig);
         }
-        let records = match self.table.pack(&scan.processes, sessions) {
+        let records = match self.table.pack(&scan.processes, groups) {
             Ok(records) => records,
             Err(error) => {
                 self.add_failed(Some(&scan.time));
@@ -239,7 +239,7 @@ impl Ring {
         self.blocks.iter().map(|block| {
             Ok(StoredScan {
                 scan: rebuild(block, &self.table)?,
-                sessions: self.table.sessions(block.pieces.iter().flatten())?,
+                groups: self.table.groups(block.pieces.iter().flatten())?,
                 missed_after: block.missed_after,
             })
         })
@@ -392,11 +392,11 @@ impl Ring {
     }
 
     /// How much the ring would keep if this scan was all it held.
-    fn bytes_alone(&self, scan: &Scan, contents_bytes: usize) -> usize {
+    fn bytes_alone(&self, scan: &Scan, groups: &ProcessGroups, contents_bytes: usize) -> usize {
         size_of::<Self>()
             + self.heap_size.list::<Block>(1)
             + contents_bytes
-            + IdentityTable::bytes_for(self.heap_size, &scan.processes)
+            + IdentityTable::bytes_for(self.heap_size, &scan.processes, groups)
             + ChildCpu::bytes_for(self.heap_size, scan)
     }
 
@@ -442,8 +442,12 @@ fn comes_after(last: &Timestamp, next: &Timestamp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::agent_of;
+    use crate::groups::{AppId, Group};
     use crate::process::{ProcessSample, Reading, Source};
     use crate::replay::ReplayKind;
+    use crate::sessions::Session;
+    use std::sync::Arc;
 
     const SECOND: u64 = 1_000_000_000;
     const MS: u64 = 1_000_000;
@@ -498,16 +502,30 @@ mod tests {
         }
     }
 
-    /// Half the processes are in a session whose root isn't running anymore.
-    fn sessions_in(scan: &Scan) -> SessionRoots {
+    fn session_of(root: ProcessId) -> Group {
+        let agent = ProcessSample {
+            path: Some("/usr/local/bin/codex".to_string()),
+            ..process(1)
+        };
+        let agent = agent_of(&agent).unwrap();
+        Group::Session(Session { root, agent })
+    }
+
+    /// Every kind of group, including a session whose root isn't running anymore.
+    fn groups_in(scan: &Scan) -> ProcessGroups {
+        let group = |id: ProcessId| match id.pid % 5 {
+            0 => session_of(process(77_777).id),
+            1 => Group::App(AppId::Bundle(format!("com.example.{}", id.pid).into())),
+            2 => Group::App(AppId::Folder(format!("/Users/me/{}.app", id.pid).into())),
+            3 => Group::System,
+            _ => Group::Single(id),
+        };
         let ids = scan.processes.iter().map(|process| process.id);
-        ids.filter(|id| id.pid % 2 == 0)
-            .map(|id| (id, process(77_777).id))
-            .collect()
+        ids.map(|id| (id, group(id))).collect()
     }
 
     fn add(ring: &mut Ring, scan: &Scan) -> Result<(), RingError> {
-        ring.add_scan(scan, &sessions_in(scan))
+        ring.add_scan(scan, &groups_in(scan))
     }
 
     fn system_sample(seconds: u64) -> SystemSample {
@@ -594,8 +612,8 @@ mod tests {
             add(&mut ring, scan).unwrap();
         }
         check(&ring);
-        let sessions: Vec<_> = ring.scans().map(|s| s.unwrap().sessions).collect();
-        assert_eq!(sessions, [&first, &second].map(sessions_in));
+        let groups: Vec<_> = ring.scans().map(|s| s.unwrap().groups).collect();
+        assert_eq!(groups, [&first, &second].map(groups_in));
         assert_eq!(stored(&ring), [first, second]);
         assert_eq!(ring.covers(), Duration::from_secs(2));
     }
@@ -782,7 +800,7 @@ mod tests {
     fn a_scan_that_only_just_fits_pushes_out_the_rest() {
         let mut ring = Ring::new(round_up);
         let big = scan(200, 1_000..2_000);
-        let needed = ring.bytes_alone(&big, ring.contents_of(&big));
+        let needed = ring.bytes_alone(&big, &groups_in(&big), ring.contents_of(&big));
 
         for (limit, fits) in [(needed, true), (needed - 1, false)] {
             ring = Ring::with_limit(limit, round_up);
@@ -905,49 +923,74 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_does_not_change_older_scans() {
+    fn a_new_group_does_not_change_older_scans() {
         let mut ring = Ring::new(round_up);
         let [root, other_root] = [77_777, 88_888].map(|number| process(number).id);
-        let sessions = [
-            SessionRoots::new(),
-            [(process(1).id, root)].into(),
-            [(process(1).id, other_root), (process(2).id, root)].into(),
-            SessionRoots::new(),
+        let app = |id: &str| Group::App(AppId::Bundle(id.into()));
+        let groups = [
+            ProcessGroups::new(),
+            [(process(1).id, session_of(root))].into(),
+            [
+                (process(1).id, session_of(other_root)),
+                (process(2).id, app("com.example.first")),
+            ]
+            .into(),
+            [
+                (process(1).id, Group::System),
+                (process(2).id, app("com.example.second")),
+            ]
+            .into(),
         ];
-        for (seconds, sessions) in (100..).zip(&sessions) {
-            ring.add_scan(&scan(seconds, [1, 2]), sessions).unwrap();
+        for (seconds, groups) in (100..).zip(&groups) {
+            ring.add_scan(&scan(seconds, [1, 2]), groups).unwrap();
         }
-        let stored =
-            |ring: &Ring| -> Vec<_> { ring.scans().map(|s| s.unwrap().sessions).collect() };
-        assert_eq!(stored(&ring), sessions);
+        let stored = |ring: &Ring| -> Vec<_> { ring.scans().map(|s| s.unwrap().groups).collect() };
+        assert_eq!(stored(&ring), groups);
         check(&ring);
 
         // The first two leave, along with what only they said about the processes.
-        ring.add_scan(&scan(702, [1, 2]), &sessions[1]).unwrap();
-        let expected = [&sessions[2], &sessions[3], &sessions[1]].map(Clone::clone);
+        ring.add_scan(&scan(702, [1, 2]), &groups[1]).unwrap();
+        let expected = [&groups[2], &groups[3], &groups[1]].map(Clone::clone);
         assert_eq!(stored(&ring), expected);
         check(&ring);
     }
 
     #[test]
-    fn a_replay_never_works_out_sessions_again() {
-        // The parents say that both belong to the agent, which isn't what was stored.
-        let mut scans = [100, 102, 104].map(|seconds| scan(seconds, [1, 2, 3]));
+    fn a_replay_never_works_out_groups_again() {
+        // The paths and parents say something else about every one of these.
+        let mut scans = [100, 102, 104].map(|seconds| scan(seconds, [1, 2, 3, 4]));
         for scan in &mut scans {
             scan.processes[0].path = Some("/usr/local/bin/claude".to_string());
             scan.processes[1].parent_pid = 1;
-            scan.processes[2].parent_pid = 1;
+            scan.processes[2].path = Some("/usr/libexec/logd".to_string());
+            scan.processes[3].path = Some("/Applications/Slack.app/Contents/MacOS/Slack".into());
         }
-        let stored: SessionRoots = [(process(3).id, process(77_777).id)].into();
+        let stored: ProcessGroups = [
+            (process(1).id, Group::System),
+            (process(2).id, Group::App(AppId::Bundle("com.gone".into()))),
+            (process(3).id, session_of(process(77_777).id)),
+            (process(4).id, Group::Single(process(4).id)),
+        ]
+        .into();
         let mut ring = Ring::new(round_up);
         for scan in &scans {
             ring.add_scan(scan, &stored).unwrap();
         }
-        let exact: Vec<_> = ring.replay().map(|r| r.unwrap().sessions).collect();
+        let exact: Vec<_> = ring.replay().map(|r| r.unwrap().groups).collect();
         let cold: Vec<_> = Replay::cold(ring.scans())
-            .map(|r| r.unwrap().sessions)
+            .map(|r| r.unwrap().groups)
             .collect();
         assert_eq!(exact, [stored.clone(), stored]);
         assert_eq!(cold, exact);
+    }
+
+    #[test]
+    fn the_ring_does_not_share_text_with_anyone() {
+        let id: Arc<str> = "com.example.app".into();
+        let groups = [(process(1).id, Group::App(AppId::Bundle(id.clone())))].into();
+        let mut ring = Ring::new(round_up);
+        ring.add_scan(&scan(100, [1]), &groups).unwrap();
+        // Ours, and the one in `groups`.
+        assert_eq!(Arc::strong_count(&id), 2);
     }
 }

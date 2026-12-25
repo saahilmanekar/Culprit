@@ -4,10 +4,12 @@
 //! What the ring keeps is exact. The extra memory for a moment is only an upper estimate: here,
 //! growing a list always copies it, while macOS can often make it bigger without a copy.
 
+use culprit_core::agents::agent_of;
 use culprit_core::clock::Timestamp;
+use culprit_core::groups::{AppId, Group, Groups, ProcessGroups};
 use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
 use culprit_core::ring::Ring;
-use culprit_core::sessions::{SessionRoots, Sessions};
+use culprit_core::sessions::{Session, Sessions};
 use culprit_core::system::{CoreTicks, SystemSample};
 use culprit_macos::allocation::allocated_size;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -101,8 +103,21 @@ fn system_sample(seconds: u64) -> SystemSample {
     }
 }
 
+fn session() -> Group {
+    let root = process(77_777, "/usr/local/bin/claude");
+    let agent = agent_of(&root).unwrap();
+    Group::Session(Session {
+        root: root.id,
+        agent,
+    })
+}
+
+fn app(id: &str) -> Group {
+    Group::App(AppId::Bundle(id.into()))
+}
+
 /// Fills a ring with scans 2 s apart, where `new` processes replace old ones every time.
-fn fill(name: &str, count: u64, new: u64, scans: u64, path: &str) {
+fn fill(name: &str, count: u64, new: u64, scans: u64, path: &str, group: &Group) {
     let start = ALLOCATED.get();
     let mut ring = Ring::new(allocated_size);
     let (mut most_counted, mut most_real, mut most_extra) = (0, 0, 0);
@@ -119,13 +134,13 @@ fn fill(name: &str, count: u64, new: u64, scans: u64, path: &str) {
             processes: (first..first + count).map(|n| process(n, path)).collect(),
             exited_during: vec![process(first, path).id; 3],
         };
-        let root = process(77_777, path).id;
-        let sessions: SessionRoots = scan.processes.iter().map(|p| (p.id, root)).collect();
+        let ids = scan.processes.iter().map(|p| p.id);
+        let groups: ProcessGroups = ids.map(|id| (id, group.clone())).collect();
         let before = ALLOCATED.get();
         PEAK.set(before);
-        ring.add_scan(&scan, &sessions).unwrap();
+        ring.add_scan(&scan, &groups).unwrap();
         most_extra = most_extra.max(PEAK.get() - before);
-        drop((scan, sessions));
+        drop((scan, groups));
 
         // The ring's own fields aren't allocated here, so leave them out.
         let counted = ring.retained_bytes() - size_of::<Ring>();
@@ -167,17 +182,43 @@ fn stays_within_16_mb_of_real_memory() {
 
     let normal = "/Applications/Some App.app/Contents/MacOS/Some App Helper (Renderer)";
     let long = "/x".repeat(512);
-    fill("600 processes", 600, 0, 320, normal);
-    fill("600, 100 new a second", 600, 200, 320, normal);
-    fill("1,500, 25 new a second", 1_500, 50, 320, normal);
-    fill("4,000, all replaced every scan", 4_000, 4_000, 40, normal);
-    fill("4,000, all replaced, long paths", 4_000, 4_000, 20, &long);
+    let app = app("com.example.some-app.helper");
+    fill("600 processes", 600, 0, 320, normal, &app);
+    fill("600, 100 new a second", 600, 200, 320, normal, &session());
+    fill(
+        "600, 100 new a second, in apps",
+        600,
+        200,
+        320,
+        normal,
+        &app,
+    );
+    fill("1,500, 25 new a second", 1_500, 50, 320, normal, &app);
+    fill(
+        "4,000, all replaced every scan",
+        4_000,
+        4_000,
+        40,
+        normal,
+        &app,
+    );
+    let folder = Group::App(AppId::Folder(long.as_str().into()));
+    fill(
+        "4,000, all replaced, long paths",
+        4_000,
+        4_000,
+        20,
+        &long,
+        &folder,
+    );
 }
 
 #[test]
-fn session_memory_is_counted_right() {
+fn session_and_group_memory_is_counted_right() {
     let start = ALLOCATED.get();
-    let mut sessions = Sessions::new();
+    let (mut sessions, mut groups) = (Sessions::new(), Groups::new());
+    // Long enough that counting one twice, or not at all, can't pass for rounding.
+    let folder = "/long".repeat(60);
     // Every scan replaces all the processes, and the number running goes up and down.
     for (turn, count) in (0..).zip([600, 600, 4_000, 600, 600, 50, 600]) {
         let first = turn * 10_000;
@@ -186,13 +227,24 @@ fn session_memory_is_counted_right() {
             took: Duration::from_millis(5),
             core_count: NonZeroU32::new(10).unwrap(),
             processes: (first..first + count)
-                .map(|n| process(n, "/usr/local/bin/claude"))
+                .map(|n| match n % 4 {
+                    0 => process(n, "/usr/local/bin/claude"),
+                    // Many apps, and only some of them have a bundle ID.
+                    _ => process(n, &format!("{folder}/{}.app/Contents/MacOS/x", n % 100)),
+                })
                 .collect(),
             exited_during: Vec::new(),
         };
-        sessions = sessions.advance(&scan).0;
-        drop(scan);
-        let counted = sessions.retained_bytes(allocated_size) - size_of::<Sessions>();
+        sessions = sessions.advance(&scan);
+        let counted_sessions = sessions.retained_bytes(allocated_size) - size_of::<Sessions>();
+        let (next, found) = groups.advance(&scan, &sessions, &|folder| {
+            let has_id = !folder.contains('3');
+            has_id.then(|| format!("com.example.{}", folder.replace('/', "-")))
+        });
+        groups = next;
+        drop((scan, found));
+        let counted_groups = groups.retained_bytes(allocated_size) - size_of::<Groups>();
+        let counted = counted_sessions + counted_groups;
         let real = ALLOCATED.get() - start;
         assert!(
             counted.abs_diff(real) <= 100 + real / 200,

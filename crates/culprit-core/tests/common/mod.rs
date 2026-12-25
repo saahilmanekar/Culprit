@@ -207,9 +207,12 @@ impl World {
                 parent_pid,
                 user_id: 501,
                 name: String::new(),
-                // Some of them are agents, wherever they are in the family.
+                // Some of them are agents or apps, wherever they are in the family.
                 path: process.zombie_for.is_none().then(|| match pid % 7 {
                     3 => "/usr/local/bin/claude".to_string(),
+                    4 => "/Applications/Some.app/Contents/MacOS/Some".to_string(),
+                    5 => format!("/Users/me/{pid}.app/Contents/MacOS/No ID"),
+                    6 => "/usr/libexec/helper".to_string(),
                     _ => "/bin/zsh".to_string(),
                 }),
                 zombie: process.zombie_for.is_some(),
