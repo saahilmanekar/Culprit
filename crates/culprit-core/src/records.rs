@@ -1,3 +1,4 @@
+use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, ProcessSample, Reading, Source};
 use std::collections::HashMap;
 
@@ -40,10 +41,12 @@ struct Entry {
     user_id: u32,
     name: Box<str>,
     path: Option<Box<str>>,
+    /// The newest scan that used it.
+    last_scan: u64,
 }
 
 impl Entry {
-    fn new(number: u32, process: &ProcessSample) -> Self {
+    fn new(number: u32, process: &ProcessSample, scan: u64) -> Self {
         Self {
             number,
             id: process.id,
@@ -52,6 +55,7 @@ impl Entry {
             user_id: process.user_id,
             name: process.name.as_str().into(),
             path: process.path.as_deref().map(Into::into),
+            last_scan: scan,
         }
     }
 
@@ -67,9 +71,9 @@ impl Entry {
 
 /// Everything records need to be turned back into processes.
 ///
-/// Entries are never edited, because older records still point to them. When something about a
-/// process changes, it gets a new entry with the same `ProcessId`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What an entry says about a process is never edited, because older records still point to it.
+/// When something changes, the process gets a new entry with the same `ProcessId`.
+#[derive(Debug, Clone)]
 pub struct IdentityTable {
     /// Sorted by number.
     entries: Vec<Entry>,
@@ -77,15 +81,32 @@ pub struct IdentityTable {
     last_number: u32,
     /// The entry of each process in the newest scan.
     current: HashMap<ProcessId, u32>,
+    /// How many scans have been packed so far, which is also the newest one's number.
+    newest_scan: u64,
+    heap_size: HeapSize,
+    /// Memory used by the names and paths.
+    text_bytes: usize,
 }
 
 impl IdentityTable {
+    pub fn new(heap_size: HeapSize) -> Self {
+        Self {
+            entries: Vec::new(),
+            last_number: 0,
+            current: HashMap::new(),
+            newest_scan: 0,
+            heap_size,
+            text_bytes: 0,
+        }
+    }
+
     /// Packs one scan's processes, in the same order. If it fails, the table hasn't changed.
     pub fn pack(&mut self, processes: &[ProcessSample]) -> Result<Vec<Record>, RecordError> {
         let mut records = Vec::with_capacity(processes.len());
         let mut current = HashMap::with_capacity(processes.len());
         let mut added = Vec::new();
         let mut last_number = self.last_number;
+        let scan = self.newest_scan + 1;
 
         for process in processes {
             let number = match self.current_entry(process.id) {
@@ -94,7 +115,7 @@ impl IdentityTable {
                     last_number = last_number
                         .checked_add(1)
                         .ok_or(RecordError::OutOfEntryNumbers)?;
-                    added.push(Entry::new(last_number, process));
+                    added.push(Entry::new(last_number, process, scan));
                     last_number
                 }
             };
@@ -102,16 +123,76 @@ impl IdentityTable {
             records.push(record_of(process, number));
         }
 
-        self.entries.extend(added);
+        let needed = self.entries.len() + added.len();
+        if needed > self.entries.capacity() {
+            // Left alone, the list would double, which could take up much of the budget.
+            let room = needed + needed / 8;
+            self.entries.reserve_exact(room - self.entries.len());
+        }
+        for entry in added {
+            self.text_bytes += text_bytes(self.heap_size, &entry.name, entry.path.as_deref());
+            self.entries.push(entry);
+        }
+        for record in &records {
+            let index = self.index_of(record.entry).expect("it was just added");
+            self.entries[index].last_scan = scan;
+        }
         self.last_number = last_number;
         self.current = current;
+        self.newest_scan = scan;
         Ok(records)
     }
 
-    /// Turns records back into the processes they were made from, in the same order.
-    pub fn unpack(&self, records: &[Record]) -> Result<Vec<ProcessSample>, RecordError> {
-        records
+    /// The number of the last scan that was packed.
+    pub fn newest_scan(&self) -> u64 {
+        self.newest_scan
+    }
+
+    /// Removes the entries that only this scan and older ones used.
+    pub fn forget_scan(&mut self, scan: u64) {
+        self.entries.retain(|entry| {
+            let keep = entry.last_scan > scan;
+            if !keep {
+                self.text_bytes -= text_bytes(self.heap_size, &entry.name, entry.path.as_deref());
+            }
+            keep
+        });
+        let used = self.entries.len();
+        if self.entries.capacity() > used * 2 + 1_000 {
+            self.entries.shrink_to(used + used / 8);
+        }
+    }
+
+    /// Gives back all the room that isn't being used.
+    pub fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.heap_size.list::<Entry>(self.entries.capacity())
+            + self
+                .heap_size
+                .map::<ProcessId, u32>(self.current.capacity())
+            + self.text_bytes
+    }
+
+    /// How much the table would keep if these processes were all it held.
+    pub fn bytes_for(heap_size: HeapSize, processes: &[ProcessSample]) -> usize {
+        let text = processes
             .iter()
+            .map(|p| text_bytes(heap_size, &p.name, p.path.as_deref()));
+        heap_size.list::<Entry>(processes.len())
+            + heap_size.map::<ProcessId, u32>(processes.len())
+            + text.sum::<usize>()
+    }
+
+    /// Turns records back into the processes they were made from, in the same order.
+    pub fn unpack<'a>(
+        &self,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Result<Vec<ProcessSample>, RecordError> {
+        records
+            .into_iter()
             .map(|record| self.unpack_one(record))
             .collect()
     }
@@ -139,12 +220,34 @@ impl IdentityTable {
     }
 
     fn entry(&self, number: u32) -> Option<&Entry> {
-        let index = self
-            .entries
-            .binary_search_by_key(&number, |entry| entry.number)
-            .ok()?;
-        Some(&self.entries[index])
+        Some(&self.entries[self.index_of(number)?])
     }
+
+    fn index_of(&self, number: u32) -> Option<usize> {
+        self.entries
+            .binary_search_by_key(&number, |entry| entry.number)
+            .ok()
+    }
+
+    #[cfg(test)]
+    pub fn use_up_numbers(&mut self) {
+        self.last_number = u32::MAX;
+    }
+
+    /// Whether these records use every entry, and the running total of text is right.
+    #[cfg(test)]
+    pub fn is_tidy<'a>(&self, records: impl Iterator<Item = &'a Record>) -> bool {
+        let used: std::collections::BTreeSet<_> = records.map(|record| record.entry).collect();
+        let text = self.entries.iter();
+        let text = text.map(|e| text_bytes(self.heap_size, &e.name, e.path.as_deref()));
+        used.into_iter()
+            .eq(self.entries.iter().map(|entry| entry.number))
+            && text.sum::<usize>() == self.text_bytes
+    }
+}
+
+fn text_bytes(heap_size: HeapSize, name: &str, path: Option<&str>) -> usize {
+    heap_size.text(name) + path.map_or(0, |path| heap_size.text(path))
 }
 
 fn record_of(process: &ProcessSample, entry: u32) -> Record {
@@ -205,6 +308,10 @@ mod tests {
         })
     }
 
+    fn table() -> IdentityTable {
+        IdentityTable::new(HeapSize::new(|bytes| bytes))
+    }
+
     fn process(pid: i32) -> ProcessSample {
         ProcessSample {
             id: ProcessId {
@@ -245,7 +352,7 @@ mod tests {
         zombie.path = None;
         let processes = [process(90), zombie, process(80)];
 
-        let mut table = IdentityTable::default();
+        let mut table = table();
         let first = table.pack(&processes).unwrap();
         assert_eq!(table.unpack(&first).unwrap(), processes);
 
@@ -260,7 +367,7 @@ mod tests {
 
     #[test]
     fn unavailable_and_zero_stay_different() {
-        let mut table = IdentityTable::default();
+        let mut table = table();
         let other = Some(Reading {
             value: 7,
             source: Source::Test,
@@ -293,7 +400,7 @@ mod tests {
             new.cpu_ns = reading(2 * SECOND);
             new.children_cpu_ns = reading(3 * SECOND);
 
-            let mut table = IdentityTable::default();
+            let mut table = table();
             let old_records = table.pack(std::slice::from_ref(&old)).unwrap();
             let new_records = table.pack(std::slice::from_ref(&new)).unwrap();
             assert_eq!(table.entries.len(), 2);
@@ -321,7 +428,7 @@ mod tests {
         let mut reused = process(50);
         reused.id.started_at_us += 91_000_000;
 
-        let mut table = IdentityTable::default();
+        let mut table = table();
         let old_records = table.pack(std::slice::from_ref(&old)).unwrap();
         let new_records = table.pack(std::slice::from_ref(&reused)).unwrap();
         assert_ne!(old_records[0].entry, new_records[0].entry);
@@ -331,7 +438,7 @@ mod tests {
 
     #[test]
     fn lookup_map_only_holds_the_newest_scan() {
-        let mut table = IdentityTable::default();
+        let mut table = table();
         let exited = table.pack(&[process(50), process(60)]).unwrap();
         table.pack(&[process(60), process(70)]).unwrap();
 
@@ -344,17 +451,19 @@ mod tests {
 
     #[test]
     fn running_out_of_numbers_changes_nothing() {
-        let mut table = IdentityTable {
-            last_number: u32::MAX - 2,
-            ..IdentityTable::default()
-        };
+        let mut table = table();
+        table.last_number = u32::MAX - 2;
         let records = table.pack(&[process(50)]).unwrap();
         let before = table.clone();
 
         // There's a number left for the first new process, but not for the second.
         let too_many = [process(50), process(60), process(70)];
         assert_eq!(table.pack(&too_many), Err(RecordError::OutOfEntryNumbers));
-        assert_eq!(table, before);
+        assert_eq!(table.entries, before.entries);
+        assert_eq!(table.last_number, before.last_number);
+        assert_eq!(table.current, before.current);
+        assert_eq!(table.newest_scan, before.newest_scan);
+        assert_eq!(table.text_bytes, before.text_bytes);
         assert_eq!(table.unpack(&records).unwrap(), [process(50)]);
 
         // The failed scan didn't use up the last number.
@@ -365,7 +474,7 @@ mod tests {
 
     #[test]
     fn a_bad_record_is_an_error() {
-        let mut table = IdentityTable::default();
+        let mut table = table();
         let good = table.pack(&[process(50)]).unwrap()[0];
 
         for entry in [0, 2] {

@@ -1,10 +1,11 @@
-//! Packs real scans into records and checks they come back the same.
+//! Puts real scans in the ring and checks they come back the same.
 
 mod common;
 
 use common::Helper;
 use culprit_core::process::{ProcessSample, Scan};
-use culprit_core::records::IdentityTable;
+use culprit_core::ring::Ring;
+use culprit_macos::allocation::allocated_size;
 use culprit_macos::process::scan;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -29,9 +30,7 @@ fn real_scans_survive_a_program_change() {
     let mut output = BufReader::new(helper.child.stdout.take().unwrap());
     output.read_line(&mut String::new()).unwrap();
 
-    let mut table = IdentityTable::default();
     let before = scan().unwrap();
-    let before_records = table.pack(&before.processes).unwrap();
 
     let mut input = helper.child.stdin.take().unwrap();
     input.write_all(b"go\n").unwrap();
@@ -47,14 +46,16 @@ fn real_scans_survive_a_program_change() {
         );
         thread::sleep(Duration::from_millis(20));
     };
-    let after_records = table.pack(&after.processes).unwrap();
 
     let (old, new) = (find(&before, pid), find(&after, pid));
     assert_eq!(old.id, new.id);
     assert_ne!(old.name, new.name);
     assert_ne!(old.path, new.path);
 
-    // Comparing the lists also compares their order.
-    assert_eq!(table.unpack(&before_records).unwrap(), before.processes);
-    assert_eq!(table.unpack(&after_records).unwrap(), after.processes);
+    let mut ring = Ring::new(allocated_size);
+    ring.add_scan(&before).unwrap();
+    ring.add_scan(&after).unwrap();
+    let stored: Vec<_> = ring.scans().map(|scan| scan.unwrap().0).collect();
+    // This also compares the order of the processes.
+    assert_eq!(stored, [before, after]);
 }
