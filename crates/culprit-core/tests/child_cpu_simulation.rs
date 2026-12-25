@@ -5,7 +5,7 @@ use culprit_core::child_cpu::{ChildCpu, FoundCpu};
 use culprit_core::clock::Timestamp;
 use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
 use std::collections::{BTreeMap, HashMap};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const RUNS: u64 = 50;
 const MS: u64 = 1_000_000;
@@ -216,6 +216,7 @@ impl World {
         }
         Scan {
             time,
+            took: Duration::from_millis(5),
             processes,
             exited_during,
         }

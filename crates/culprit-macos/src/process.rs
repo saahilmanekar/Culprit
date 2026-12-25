@@ -3,30 +3,29 @@ use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample, Reading, Sc
 use libproc::kinfo::{KProcInfo, KinfoProc};
 use libproc::pid_rusage::{RUsageInfoV1, pidrusage};
 use libproc::proc_pid::{self, kproc_info_raw};
-use libproc::processes::{ProcFilter, pids_by_type};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::time::Instant;
 use std::{io, ptr};
 
 // SZOMB in macOS's <sys/proc.h>.
 const ZOMBIE: i8 = 5;
 
+/// How many processes to make room for. If there are more, we try the next size.
+const LIST_SIZES: [usize; 4] = [1_000, 4_000, 16_000, 64_000];
+
 /// Reads every running process.
 pub fn scan() -> io::Result<Scan> {
+    // This clock pauses during sleep, like the awake clock.
+    let started = Instant::now();
     let time = clock::now().ok_or_else(|| io::Error::other("couldn't read the clocks"))?;
     let timebase = timebase();
 
     // List everything before reading any usage, so a child that's missing from the list has
     // already added its CPU to its parent's counter.
-    let mut listed = Vec::new();
-    for pid in pids_by_type(ProcFilter::All)? {
-        // sysctl works for every process, unlike the libproc calls below.
-        if let Ok(info) = kproc_info_raw(pid as i32) {
-            listed.push(info);
-        }
-    }
+    let mut listed = list()?;
     sort_parents_first(&mut listed);
 
     let mut processes = Vec::new();
@@ -39,9 +38,62 @@ pub fn scan() -> io::Result<Scan> {
     }
     Ok(Scan {
         time,
+        took: started.elapsed(),
         processes,
         exited_during,
     })
+}
+
+fn list() -> io::Result<Vec<KinfoProc>> {
+    for room in LIST_SIZES {
+        if let Some(listed) = list_up_to(room)? {
+            return check_complete(listed);
+        }
+    }
+    Err(io::Error::other("there are too many processes to list"))
+}
+
+/// We're always running, so a list without us can't be right. This also turns away an empty
+/// one, which would look like every process had exited.
+fn check_complete(listed: Vec<KinfoProc>) -> io::Result<Vec<KinfoProc>> {
+    let own_pid = std::process::id() as i32;
+    if listed.iter().any(|info| info.kp_proc.p_pid == own_pid) {
+        Ok(listed)
+    } else {
+        Err(io::Error::other("macOS gave us an incomplete process list"))
+    }
+}
+
+/// Lists every process with one call to macOS, or returns `None` if there are more than
+/// `room`. Unlike libproc, sysctl also works for other users' processes.
+fn list_up_to(room: usize) -> io::Result<Option<Vec<KinfoProc>>> {
+    let mut query = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    let mut listed: Vec<KinfoProc> = Vec::with_capacity(room);
+    let mut size = room * size_of::<KinfoProc>();
+    // SAFETY: macOS writes at most `size` bytes into `listed`, which has that much room.
+    let result = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            query.len() as u32,
+            listed.as_mut_ptr().cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOMEM) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    if !size.is_multiple_of(size_of::<KinfoProc>()) {
+        return Err(io::Error::other("macOS changed its process records"));
+    }
+    // SAFETY: macOS filled in `size` bytes, and any bytes are a valid `KinfoProc`.
+    unsafe { listed.set_len(size / size_of::<KinfoProc>()) };
+    Ok(Some(listed))
 }
 
 /// Puts parents before their children. If we read a child first, it could exit before we got
@@ -164,4 +216,26 @@ fn timebase() -> mach_timebase_info_data_t {
 
 fn ticks_to_ns(ticks: u64, timebase: mach_timebase_info_data_t) -> u64 {
     ticks * timebase.numer as u64 / timebase.denom as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_that_does_not_fit_is_not_cut_short() {
+        assert!(list_up_to(10).unwrap().is_none());
+        assert!(list().unwrap().len() > 10);
+    }
+
+    #[test]
+    fn an_empty_or_incomplete_list_is_an_error() {
+        assert!(check_complete(Vec::new()).is_err());
+
+        let mut listed = list().unwrap();
+        let own_pid = std::process::id() as i32;
+        listed.retain(|info| info.kp_proc.p_pid != own_pid);
+        assert!(!listed.is_empty());
+        assert!(check_complete(listed).is_err());
+    }
 }

@@ -1,3 +1,4 @@
+use crate::clock;
 use crate::process::read_setting;
 use culprit_core::system::{
     CoreTicks, Memory, MemoryCounters, MemoryGauges, Pressure, SystemSample,
@@ -19,8 +20,12 @@ const HOST_VM_INFO64: i32 = 4;
 
 /// Reads how the whole Mac is doing. Don't call it more than about twice a second, because
 /// macOS then starts repeating old memory statistics.
-pub fn read() -> SystemSample {
-    SystemSample {
+///
+/// Returns `None` if the clocks can't be read. Anything else that fails is only missing from
+/// the sample.
+pub fn read() -> Option<SystemSample> {
+    Some(SystemSample {
+        time: clock::now()?,
         cores: read_cores(),
         memory: read_memory(),
         swap_used: read_swap_used(),
@@ -28,7 +33,7 @@ pub fn read() -> SystemSample {
             .ok()
             .and_then(pressure_from),
         load_average: read_load_average(),
-    }
+    })
 }
 
 fn read_cores() -> Option<Vec<CoreTicks>> {

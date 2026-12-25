@@ -312,6 +312,7 @@ mod tests {
                 wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + seconds),
                 boot_id: Some("this boot".to_string()),
             },
+            took: Duration::from_millis(5),
             processes: all,
             exited_during: Vec::new(),
         }

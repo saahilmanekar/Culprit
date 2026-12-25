@@ -1,9 +1,13 @@
+use crate::clock::Timestamp;
+
 /// How the whole Mac is doing at one moment.
 ///
 /// Anything macOS wouldn't tell us is `None`, never zero or "normal". Each field always
 /// comes from the same macOS call, so there's no source to keep track of.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemSample {
+    /// Read just before everything else.
+    pub time: Timestamp,
     /// One entry per core, from `host_processor_info`. The order is macOS's own, and
     /// doesn't tell us which cores are the fast ones.
     pub cores: Option<Vec<CoreTicks>>,

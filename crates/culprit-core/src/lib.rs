@@ -5,5 +5,6 @@ pub mod child_cpu;
 pub mod clock;
 pub mod cpu;
 pub mod lineage;
+pub mod memory;
 pub mod process;
 pub mod system;
