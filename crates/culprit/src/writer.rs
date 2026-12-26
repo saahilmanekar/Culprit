@@ -156,8 +156,9 @@ impl Writer {
     fn stop_within(self, now: Timestamp, longest: Duration) -> Stopped {
         self.shared.lock().stop = Some(Stop {
             time: now,
-            // A bit sooner than we stop waiting, so we still hear what went wrong.
-            deadline: Instant::now() + longest * 4 / 5,
+            // The last try starts before this and can take more than a second, so this is early
+            // enough to still hear what went wrong.
+            deadline: Instant::now() + longest * 3 / 5,
         });
         self.shared.changed.notify_one();
         match self.result.recv_timeout(longest) {
@@ -951,6 +952,31 @@ pub(crate) mod tests {
         let stopped = failing.stop_within(at(40), Duration::from_secs(2));
         let failed = matches!(stopped, Stopped::Failed(StoreError::Sqlite(_)));
         assert!(failed, "{stopped:?}");
+    }
+
+    // Each try waits about a second for another program, and longer on a slow Mac.
+    #[test]
+    fn a_stop_still_says_what_went_wrong_when_every_try_is_slow() {
+        let stops = [1_000, 1_100, 1_200, 1_300, 1_400, 1_500].map(|ms| {
+            thread::spawn(move || {
+                let slow = writer(None, move |call| {
+                    if !matches!(call, Call::Save { .. } | Call::Stop) {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(ms));
+                    Some(Fault::Fails(disk_full()))
+                });
+                slow.add(window(0, 1), None);
+                (ms, slow.stop(at(20)))
+            })
+        });
+        for stop in stops {
+            let (ms, stopped) = stop.join().unwrap();
+            assert!(
+                matches!(stopped, Stopped::Failed(_)),
+                "{ms} ms: {stopped:?}"
+            );
+        }
     }
 
     pub(crate) fn crashed_writer() -> Writer {
