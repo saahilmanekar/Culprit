@@ -26,13 +26,14 @@ done
 #[test]
 fn real_scans_replay_the_same_as_live() {
     let _family = Helper::start(Command::new("sh").args(["-c", FAMILY]));
-    // Small enough that most of the scans get dropped along the way.
+    // Small enough that some scans get dropped along the way. It needs some room to spare,
+    // because one more process can make the ring's lists take almost twice the memory.
     let one = {
         let mut history = History::new(allocated_size, bundle_id);
         history.add_scan(scan().unwrap()).unwrap();
         history.ring().retained_bytes()
     };
-    let mut history = History::with_limit(one * 3 / 2, allocated_size, bundle_id);
+    let mut history = History::with_limit(one * 9 / 4, allocated_size, bundle_id);
 
     let mut live = Vec::new();
     for turn in 0..40 {
@@ -56,7 +57,7 @@ fn real_scans_replay_the_same_as_live() {
         "{} scans replayed after {dropped} were dropped",
         replayed.len()
     );
-    assert!(dropped > 0 && replayed.len() >= 5);
+    assert!(dropped >= 5 && replayed.len() >= 5);
     assert_eq!(replayed, live[dropped + 1..]);
 
     let results = replayed.iter().flat_map(|(_, _, usage)| usage);
