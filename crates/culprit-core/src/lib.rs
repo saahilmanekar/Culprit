@@ -4,6 +4,7 @@ pub mod agents;
 pub mod child_cpu;
 pub mod clock;
 pub mod cpu;
+pub mod gaps;
 pub mod groups;
 mod heap_size;
 pub mod history;

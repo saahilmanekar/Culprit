@@ -1,6 +1,8 @@
+use super::gaps::MOST_GAPS;
 use super::limits::{Remover, set_foreign_keys};
 use super::{Store, StoreError};
 use crate::clock::{Gap, Timestamp};
+use crate::gaps::RecordingGap;
 use crate::groups::{AppId, Group};
 use crate::process::{ProcessId, Source};
 use crate::ring::{Missed, MissedTime, MissedTimes};
@@ -94,7 +96,20 @@ impl Store {
     /// others have to be newer than everything in their table, and take the place of the oldest
     /// ones once it's full.
     pub fn save(&mut self, windows: &[Summary], minutes: &[Summary]) -> Result<(), StoreError> {
-        if windows.len() > MOST_WINDOWS || minutes.len() > MOST_MINUTES {
+        self.save_with_gaps(windows, minutes, &[])
+    }
+
+    /// The same, together with what's missing around them.
+    ///
+    /// Save everything in the order it happened. After a crash, only the time after the newest
+    /// thing that was saved gets a gap, so nothing older may still be waiting.
+    pub fn save_with_gaps(
+        &mut self,
+        windows: &[Summary],
+        minutes: &[Summary],
+        gaps: &[RecordingGap],
+    ) -> Result<(), StoreError> {
+        if windows.len() > MOST_WINDOWS || minutes.len() > MOST_MINUTES || gaps.len() > MOST_GAPS {
             return Err(StoreError::NotSavable("it's too much for one save"));
         }
         // A cleanup turns them off.
@@ -118,6 +133,9 @@ impl Store {
             for summary in summaries {
                 saving.save(summary, tables)?;
             }
+        }
+        for gap in gaps {
+            saving.save_gap(gap, self.limits.gaps)?;
         }
         let new = saving.new;
         db.commit()?;
@@ -166,8 +184,8 @@ impl Store {
 }
 
 /// A save that isn't finished yet.
-struct Saving<'a> {
-    db: &'a Transaction<'a>,
+pub(super) struct Saving<'a> {
+    pub(super) db: &'a Transaction<'a>,
     known: &'a HashMap<AppId, i64>,
     /// Only counts once the save is finished.
     new: HashMap<AppId, i64>,
@@ -190,7 +208,7 @@ impl Saving<'_> {
 
         columns.add("id", self.remover.make_room(tables)?);
         columns.add("boot", boot);
-        columns.insert(self.db, tables.summaries)?;
+        columns.insert(self.db, tables.summaries, "")?;
         let id = self.db.last_insert_rowid();
 
         for (group, workload) in &summary.workloads {
@@ -260,10 +278,10 @@ impl Saving<'_> {
         let mut columns = workload_columns(workload)?;
         columns.add("summary", summary);
         columns.add("workload", who);
-        columns.insert(self.db, tables.rows)
+        columns.insert(self.db, tables.rows, "")
     }
 
-    fn boot(&self, boot_id: &SafeName) -> Result<i64, StoreError> {
+    pub(super) fn boot(&self, boot_id: &SafeName) -> Result<i64, StoreError> {
         let boot_id = [boot_id.as_str()];
         let found = "SELECT id FROM boots WHERE boot_id = ?";
         let found = self.db.query_row(found, boot_id, |row| row.get(0));
@@ -372,10 +390,10 @@ impl Saving<'_> {
 
 /// Values together with their column's name, so they can't end up in the wrong one.
 #[derive(Default)]
-struct Columns(Vec<(String, Value)>);
+pub(super) struct Columns(Vec<(String, Value)>);
 
 impl Columns {
-    fn add(&mut self, name: &str, value: impl Into<Value>) {
+    pub(super) fn add(&mut self, name: &str, value: impl Into<Value>) {
         self.0.push((name.to_string(), value.into()));
     }
 
@@ -440,11 +458,16 @@ impl Columns {
     }
 
     /// Columns that aren't mentioned are NULL.
-    fn insert(self, db: &Connection, table: &str) -> Result<(), StoreError> {
+    pub(super) fn insert(
+        self,
+        db: &Connection,
+        table: &str,
+        ending: &str,
+    ) -> Result<(), StoreError> {
         let (names, values): (Vec<_>, Vec<_>) = self.0.into_iter().unzip();
         let places = vec!["?"; names.len()].join(", ");
         let names = names.join(", ");
-        let sql = format!("INSERT INTO {table} ({names}) VALUES ({places})");
+        let sql = format!("INSERT INTO {table} ({names}) VALUES ({places}) {ending}");
         db.execute(&sql, params_from_iter(values))?;
         Ok(())
     }
@@ -612,13 +635,13 @@ fn measured(amount: u64, measured_over: u64) -> Option<u64> {
 }
 
 /// SQLite's biggest number is half of ours.
-fn whole(number: u64) -> Result<i64, StoreError> {
+pub(super) fn whole(number: u64) -> Result<i64, StoreError> {
     let too_big = |_| StoreError::NotSavable("a number is too big");
     number.try_into().map_err(too_big)
 }
 
 /// Nanoseconds since 1970, or before it if it's negative.
-fn wall_ns(wall: SystemTime) -> Result<i64, StoreError> {
+pub(super) fn wall_ns(wall: SystemTime) -> Result<i64, StoreError> {
     let ns = match wall.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_nanos()),
         Err(before) => i64::try_from(before.duration().as_nanos()).map(|ns| -ns),
@@ -821,7 +844,7 @@ fn read_missed(row: &Row, prefix: &str) -> Result<Missed, StoreError> {
     })
 }
 
-fn read_time(row: &Row, prefix: &str) -> Result<Option<MissedTime>, StoreError> {
+pub(super) fn read_time(row: &Row, prefix: &str) -> Result<Option<MissedTime>, StoreError> {
     let Some(awake_ns) = known(row, &format!("{prefix}_awake_ns"))? else {
         return Ok(None);
     };
@@ -839,7 +862,7 @@ fn read_time(row: &Row, prefix: &str) -> Result<Option<MissedTime>, StoreError> 
     }))
 }
 
-fn number<T: TryFrom<i64>>(row: &Row, name: &str) -> Result<T, StoreError> {
+pub(super) fn number<T: TryFrom<i64>>(row: &Row, name: &str) -> Result<T, StoreError> {
     known(row, name)?.ok_or_else(|| damaged("a number is missing"))
 }
 
@@ -849,7 +872,7 @@ fn known<T: TryFrom<i64>>(row: &Row, name: &str) -> Result<Option<T>, StoreError
     number.transpose()
 }
 
-fn damaged(what: &str) -> StoreError {
+pub(super) fn damaged(what: &str) -> StoreError {
     StoreError::Damaged(what.to_string())
 }
 

@@ -1,3 +1,4 @@
+mod gaps;
 mod limits;
 mod summaries;
 
@@ -157,6 +158,7 @@ fn create(path: &Path, limits: Limits) -> Result<(), StoreError> {
     db.pragma_update(None, "application_id", MARK)?;
     db.pragma_update(None, "user_version", FORMAT)?;
     summaries::create_tables(&db)?;
+    db.execute_batch(include_str!("store/gaps.sql"))?;
     db.close().map_err(|(_, error)| error)?;
 
     // Unlike a rename, this fails if the name has been taken in the meantime.

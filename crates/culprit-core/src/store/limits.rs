@@ -11,6 +11,8 @@ pub(super) struct Limits {
     // history, but short windows cover less, and time asleep or not running isn't in there.
     pub windows: i64,
     pub minutes: i64,
+    /// Also a count.
+    pub gaps: i64,
     /// The part of the main file that holds data. Over this, a save removes the oldest summaries.
     pub occupied: i64,
     /// The whole main file, with the free space inside it. Deleting never makes it smaller.
@@ -25,6 +27,7 @@ impl Limits {
     pub const REAL: Self = Self {
         windows: 8_640,
         minutes: 43_200,
+        gaps: 10_000,
         occupied: 170_000_000,
         allocated: 180_000_000,
         extra: 8_000_000,
@@ -177,54 +180,54 @@ impl Store {
         Ok(size)
     }
 
-    /// Removes workloads and boots that no summary uses any more.
+    /// Removes workloads and boots that nothing uses any more, one step at a time. Returns
+    /// whether there's more, so saves can go in between. Nothing limits how long a step takes,
+    /// so never call this on the thread that takes samples.
     ///
     /// With foreign keys on, SQLite would search all rows again for every workload it deletes.
     /// So they're off for this, and all references are checked before anything is final.
-    pub fn remove_unused(&mut self) -> Result<(), StoreError> {
+    pub fn remove_unused(&mut self) -> Result<bool, StoreError> {
         let off = set_foreign_keys(&self.db, false);
-        let removed = off.and_then(|()| self.remove_all_unused());
+        let removed = off.and_then(|()| self.remove_some_unused());
         // Whatever happened. `save` checks it again, so it never works without them.
         let on = set_foreign_keys(&self.db, true);
-        removed.and(on)
+        removed.and_then(|more| on.map(|()| more))
     }
 
-    fn remove_all_unused(&mut self) -> Result<(), StoreError> {
-        loop {
-            // Each step can write more than a save does.
-            self.check_extra_files(self.limits.extra / 2)?;
-            let db = self
-                .db
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let removed: HashSet<i64> = db
-                .prepare(
-                    "DELETE FROM workloads WHERE id IN (
+    fn remove_some_unused(&mut self) -> Result<bool, StoreError> {
+        // Each step can write more than a save does.
+        self.check_extra_files(self.limits.extra / 2)?;
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed: HashSet<i64> = db
+            .prepare(
+                "DELETE FROM workloads WHERE id IN (
                         SELECT id FROM workloads WHERE id NOT IN (
                             SELECT workload FROM window_rows UNION ALL
                             SELECT workload FROM minute_rows
                         ) LIMIT ?
                     ) RETURNING id",
-                )?
-                .query_map([MOST_UNUSED_REMOVED], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            db.execute(
-                "DELETE FROM boots WHERE id NOT IN (
+            )?
+            .query_map([MOST_UNUSED_REMOVED], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        db.execute(
+            "DELETE FROM boots WHERE id NOT IN (
                     SELECT boot FROM windows UNION ALL
                     SELECT boot FROM minutes UNION ALL
-                    SELECT boot FROM workloads WHERE boot IS NOT NULL
+                    SELECT boot FROM workloads WHERE boot IS NOT NULL UNION ALL
+                    SELECT start_boot FROM gaps WHERE start_boot IS NOT NULL UNION ALL
+                    SELECT end_boot FROM gaps WHERE end_boot IS NOT NULL
                 )",
-                [],
-            )?;
-            if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
-                return Err(StoreError::Damaged("something in use is missing".into()));
-            }
-            db.commit()?;
-            // SQLite can give their numbers to other workloads now.
-            self.app_folders.retain(|_, id| !removed.contains(id));
-            if removed.len() < MOST_UNUSED_REMOVED as usize {
-                return Ok(());
-            }
+            [],
+        )?;
+        if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(StoreError::Damaged("something in use is missing".into()));
         }
+        db.commit()?;
+        // SQLite can give their numbers to other workloads now.
+        self.app_folders.retain(|_, id| !removed.contains(id));
+        Ok(removed.len() == MOST_UNUSED_REMOVED as usize)
     }
 }
 
@@ -461,8 +464,9 @@ mod tests {
             let main = fs::metadata(&store.path).unwrap().len();
             assert!(main <= limits.allocated as u64);
             let extra = store.extra_size().unwrap();
-            // Without the limit, SQLite only empties the WAL after 4 MB.
-            assert!(extra <= limits.extra + 1_000_000, "{extra}");
+            // One save adds about 1 MB. Rows are saved in a random order, so it's never exactly
+            // the same. Without the limit, SQLite only empties the WAL after 4 MB.
+            assert!(extra <= limits.extra + 1_500_000, "{extra}");
 
             // What's left is the newest of each, and nothing older than what's gone.
             let left = [starts(&store, "windows"), starts(&store, "minutes")];
@@ -568,18 +572,25 @@ mod tests {
             store.db.execute_batch("DROP TRIGGER plant").unwrap();
         }
 
-        // More than fits in one step.
+        // More than fits in one step, and there's time for a save after the first.
         let many = "WITH RECURSIVE n(n) AS (SELECT 100 UNION ALL SELECT n + 1 FROM n LIMIT 10500)
             INSERT INTO workloads (kind, boot, pid, started_at_us) SELECT 'process', 1, n, 1 FROM n";
         store.db.execute_batch(many).unwrap();
-        store.remove_unused().unwrap();
+        assert!(store.remove_unused().unwrap());
+        assert!((400..600).contains(&count(&store, "workloads")));
+        assert!(foreign_keys_work(&store));
+        assert!(contents(&store).1 == before.1 && contents(&store).2 == before.2);
+        store
+            .save(&[one(20, "third", &[process(6), kept_folder.clone()])], &[])
+            .unwrap();
+        assert!(!store.remove_unused().unwrap());
         assert_eq!(counts(&store), [2, 6, 2, 4, 1, 2]);
         assert_eq!(
             numbers(
                 &store,
                 "SELECT pid FROM workloads WHERE pid > 0 ORDER BY pid"
             ),
-            [1, 4, 5]
+            [1, 5, 6]
         );
         let folders: Vec<_> = store.app_folders.keys().cloned().map(Group::App).collect();
         assert_eq!(folders, [kept_folder]);
@@ -589,7 +600,7 @@ mod tests {
         store.remove_unused().unwrap();
         assert_eq!(counts(&store), [2, 6, 2, 4, 1, 2]);
         set_foreign_keys(&store.db, false).unwrap();
-        store.save(&[window(20, "third")], &[]).unwrap();
+        store.save(&[window(30, "third")], &[]).unwrap();
         assert!(foreign_keys_work(&store));
 
         // During a transaction SQLite won't turn them on, so nothing may be saved.
@@ -597,11 +608,11 @@ mod tests {
             .db
             .execute_batch("PRAGMA foreign_keys = OFF; BEGIN")
             .unwrap();
-        let error = store.save(&[window(30, "third")], &[]).unwrap_err();
+        let error = store.save(&[window(40, "third")], &[]).unwrap_err();
         assert!(matches!(error, StoreError::Io(_)), "{error:?}");
         store.db.execute_batch("ROLLBACK").unwrap();
         let newest = numbers(&store, "SELECT max(start_awake_ns) FROM windows");
-        assert_eq!(newest, [20]);
+        assert_eq!(newest, [30]);
     }
 
     #[test]
@@ -674,11 +685,12 @@ mod tests {
         let Limits {
             windows,
             minutes,
+            gaps,
             occupied,
             allocated,
             extra,
         } = Limits::REAL;
-        assert_eq!([windows, minutes], [8_640, 43_200]);
+        assert_eq!([windows, minutes, gaps], [8_640, 43_200, 10_000]);
         assert!(occupied < allocated);
         assert!(allocated as u64 + extra + 10_000_000 < 200_000_000);
         assert!(allocated as u64 + extra / 2 + 13_000_000 < 200_000_000);
@@ -702,7 +714,7 @@ mod tests {
             for _ in 0..80 {
                 match random(12) {
                     0 => store = place.open_with(SMALL),
-                    1 => store.remove_unused().unwrap(),
+                    1 => assert!(!store.remove_unused().unwrap()),
                     2 => (boot, now) = (boot + 1, [random(50), random(50)]),
                     3 => {
                         // Too late, even though a new one comes with it.
