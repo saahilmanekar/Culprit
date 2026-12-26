@@ -10,4 +10,5 @@ culprit-core.workspace = true
 culprit-macos.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 rusqlite.workspace = true

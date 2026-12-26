@@ -221,6 +221,18 @@ fn path_is_the_real_file_behind_a_symlink() {
     assert_eq!(found.path.as_deref(), Some("/bin/sleep"));
 }
 
+// The daemon keeps them for every process, so spare room in them adds up.
+#[test]
+fn names_and_paths_take_no_extra_room() {
+    let samples = scan().unwrap().processes;
+
+    let paths = samples.iter().filter_map(|sample| sample.path.as_ref());
+    assert!(paths.clone().count() > 100);
+    for text in samples.iter().map(|sample| &sample.name).chain(paths) {
+        assert!(text.capacity() < text.len() + 32, "{text:?}");
+    }
+}
+
 #[test]
 fn spots_a_zombie() {
     // `true` exits at once and stays a zombie until it's dropped.

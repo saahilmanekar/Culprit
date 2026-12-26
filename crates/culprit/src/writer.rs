@@ -39,7 +39,7 @@ pub struct Status {
     /// Rows that aren't saved yet, plus one for each summary.
     pub waiting_rows: usize,
     pub waiting_gaps: usize,
-    /// Why the last save failed. `None` once one works.
+    /// Why the last save failed, without any paths. `None` once one works.
     pub save_problem: Option<String>,
     /// The same for the last cleanup.
     pub cleanup_problem: Option<String>,
@@ -156,8 +156,9 @@ impl Writer {
     fn stop_within(self, now: Timestamp, longest: Duration) -> Stopped {
         self.shared.lock().stop = Some(Stop {
             time: now,
-            // A bit sooner than we stop waiting, so we still hear what went wrong.
-            deadline: Instant::now() + longest * 4 / 5,
+            // The last try starts before this and can take more than a second, so this is early
+            // enough to still hear what went wrong.
+            deadline: Instant::now() + longest * 3 / 5,
         });
         self.shared.changed.notify_one();
         match self.result.recv_timeout(longest) {
@@ -275,7 +276,7 @@ impl<D: Database> Worker<D> {
                 Ok(false) => now + CLEAN_UP_EVERY,
                 Err(_) => now + SAVE_EVERY,
             };
-            self.shared.lock().cleanup_problem = more.err().map(|error| format!("{error:?}"));
+            self.shared.lock().cleanup_problem = more.err().map(|error| error.to_string());
             return true;
         }
         false
@@ -341,7 +342,7 @@ impl<D: Database> Worker<D> {
                 return Ok(true);
             }
         }
-        state.save_problem = Some(format!("{error:?}"));
+        state.save_problem = Some(error.to_string());
         state.queue.put_back(batch);
         Err(error)
     }
@@ -389,7 +390,7 @@ impl<D: Database> Worker<D> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::queue::tests::{at, gap, summary, window};
     use super::queue::{MOST_ROWS, MOST_SUMMARIES};
     use super::*;
@@ -731,7 +732,7 @@ mod tests {
             gaps: 1,
         };
         assert_eq!(bench.run_at(60), [all(3), Call::CleanUp]);
-        for problem in ["DiskFull", "Full", "the disk is gone", "the disk is gone"] {
+        for problem in ["DiskFull", "another program", "macOS", "macOS"] {
             let state = bench.shared.lock();
             assert!(state.save_problem.as_ref().unwrap().contains(problem));
             assert_eq!((state.queue.rows(), state.queue.gaps()), (6, 1));
@@ -953,12 +954,42 @@ mod tests {
         assert!(failed, "{stopped:?}");
     }
 
+    // Each try waits about a second for another program, and longer on a slow Mac.
     #[test]
-    fn sampling_goes_on_after_the_writer_crashed() {
+    fn a_stop_still_says_what_went_wrong_when_every_try_is_slow() {
+        let stops = [1_000, 1_100, 1_200, 1_300, 1_400, 1_500].map(|ms| {
+            thread::spawn(move || {
+                let slow = writer(None, move |call| {
+                    if !matches!(call, Call::Save { .. } | Call::Stop) {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(ms));
+                    Some(Fault::Fails(disk_full()))
+                });
+                slow.add(window(0, 1), None);
+                (ms, slow.stop(at(20)))
+            })
+        });
+        for stop in stops {
+            let (ms, stopped) = stop.join().unwrap();
+            assert!(
+                matches!(stopped, Stopped::Failed(_)),
+                "{ms} ms: {stopped:?}"
+            );
+        }
+    }
+
+    pub(crate) fn crashed_writer() -> Writer {
         let writer = writer(None, |_| panic!("on purpose"));
         while writer.status().is_running {
             thread::sleep(Duration::from_millis(1));
         }
+        writer
+    }
+
+    #[test]
+    fn a_crashed_writer_never_holds_up_sampling() {
+        let writer = crashed_writer();
         for n in 0..3_000 {
             writer.add(window(n * 10, 9), None);
         }

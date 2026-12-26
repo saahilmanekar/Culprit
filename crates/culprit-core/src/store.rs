@@ -9,6 +9,7 @@ use crate::groups::AppId;
 use limits::Limits;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, DirBuilder, File, FileType, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -72,6 +73,35 @@ pub enum StoreError {
     Io(io::Error),
 }
 
+/// What to tell the user. Never has a path in it, because those contain the user's name. The
+/// errors from SQLite and macOS can have one too, so only their kind is shown.
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::WrongType(_) => write!(f, "the database or its folder is something else"),
+            Self::WrongOwner(_) => write!(f, "the database or its folder isn't yours"),
+            Self::NotPrivate(_) => write!(f, "other users can open the database or its folder"),
+            Self::Leftover(_) => write!(f, "there are old SQLite files next to the database"),
+            Self::NotOurs => write!(f, "the database wasn't made by Culprit"),
+            Self::UnknownFormat(format) => {
+                write!(
+                    f,
+                    "another version of Culprit made the database (format {format})"
+                )
+            }
+            Self::Damaged(_) => write!(f, "the database is damaged"),
+            Self::NotSavable(what) => write!(f, "something can't be stored: {what}"),
+            Self::Stale => write!(f, "the database already has something newer"),
+            Self::Full => write!(f, "another program is holding up the database"),
+            Self::Sqlite(error) => match error.sqlite_error_code() {
+                Some(code) => write!(f, "SQLite reported {code:?}"),
+                None => write!(f, "SQLite reported an error"),
+            },
+            Self::Io(error) => write!(f, "macOS reported: {}", error.kind()),
+        }
+    }
+}
+
 impl From<io::Error> for StoreError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
@@ -106,10 +136,7 @@ impl Store {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         };
-        match DirBuilder::new().mode(0o700).create(folder) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
-            _ => check_private(folder, FileType::is_dir, user_id)?,
-        }
+        prepare_folder(folder, user_id)?;
 
         // Links above our own folder are fine, but SQLite is told to refuse any.
         let path = folder.canonicalize()?.join(name);
@@ -139,6 +166,15 @@ impl Store {
     /// Dropping it closes it too, but then nobody hears about errors.
     pub fn close(self) -> Result<(), StoreError> {
         self.db.close().map_err(|(_, error)| error.into())
+    }
+}
+
+/// Makes the folder for the database if there isn't one, but not the folders above it. Either
+/// way, it has to belong to `user_id` and be closed to other users.
+pub fn prepare_folder(folder: &Path, user_id: u32) -> Result<(), StoreError> {
+    match DirBuilder::new().mode(0o700).create(folder) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error.into()),
+        _ => check_private(folder, FileType::is_dir, user_id),
     }
 }
 

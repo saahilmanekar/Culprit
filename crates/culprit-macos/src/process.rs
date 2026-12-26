@@ -1,14 +1,14 @@
 use crate::clock;
 use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample, Reading, Scan, Source};
 use libproc::kinfo::{KProcInfo, KinfoProc};
-use libproc::pid_rusage::{RUsageInfoV1, pidrusage};
+use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::proc_pid::{self, kproc_info_raw};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::num::NonZeroU32;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{io, ptr};
 
 // SZOMB in macOS's <sys/proc.h>.
@@ -126,6 +126,35 @@ fn sort_parents_first(listed: &mut [KinfoProc]) {
     });
 }
 
+/// What this program has used since it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnUsage {
+    pub cpu: Duration,
+    /// In bytes, like the next two.
+    pub footprint: u64,
+    pub highest_footprint: u64,
+    /// What it wrote to files. The SSD itself can write less or more than that. We don't use
+    /// `ri_diskio_byteswritten`, because it misses what macOS writes to the disk later.
+    pub logical_writes: u64,
+}
+
+pub fn own_usage() -> Option<OwnUsage> {
+    let usage = pidrusage::<RUsageInfoV4>(std::process::id() as i32).ok()?;
+    let ticks = usage.ri_user_time + usage.ri_system_time;
+    Some(OwnUsage {
+        cpu: Duration::from_nanos(ticks_to_ns(ticks, timebase())),
+        footprint: usage.ri_phys_footprint,
+        highest_footprint: usage.ri_lifetime_max_phys_footprint,
+        logical_writes: usage.ri_logical_writes,
+    })
+}
+
+/// The user this program runs as.
+pub fn user_id() -> u32 {
+    // SAFETY: this only returns a number, and it can't fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Reads how many processes macOS allows at once.
 pub fn limits() -> io::Result<ProcessLimits> {
     Ok(ProcessLimits {
@@ -165,30 +194,37 @@ fn id_from(info: &KinfoProc) -> ProcessId {
 /// Reads one process, or returns `None` if it has exited since it was listed.
 fn read(info: &KinfoProc, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> {
     let pid = info.kp_proc.p_pid;
-    let name = match proc_pid::name(pid) {
-        Ok(name) => name,
+    let usage = rusage(pid);
+    let name = match &usage {
+        // Asking for the full name would fail too.
+        Err(error) if is_hidden(error) => None,
+        _ => proc_pid::name(pid).ok(),
+    };
+    let name = match name {
+        Some(mut name) => {
+            // libproc reserves 4 KB for every name. Keeping all that for each process more than
+            // doubled the daemon's memory.
+            name.shrink_to_fit();
+            name
+        }
         // Other users' processes only give the short name, up to 16 characters.
-        Err(_) => KProcInfo::from(info).comm,
+        None => KProcInfo::from(info).comm,
     };
 
-    let (started_awake_ns, footprint, cpu_ns, children_cpu_ns) =
-        match pidrusage::<RUsageInfoV1>(pid) {
-            Ok(usage) => {
-                let own_ticks = usage.ri_user_time + usage.ri_system_time;
-                let children_ticks = usage.ri_child_user_time + usage.ri_child_system_time;
-                (
-                    Some(ticks_to_ns(usage.ri_proc_start_abstime, timebase)),
-                    from_rusage(usage.ri_phys_footprint),
-                    from_rusage(ticks_to_ns(own_ticks, timebase)),
-                    from_rusage(ticks_to_ns(children_ticks, timebase)),
-                )
-            }
-            // Either it's another user's process, or it's gone.
-            Err(_) => {
-                kproc_info_raw(pid).ok()?;
-                (None, None, None, None)
-            }
-        };
+    let (started_awake_ns, footprint, cpu_ns, children_cpu_ns) = match usage {
+        Ok(usage) => {
+            let own_ticks = usage.ri_user_time + usage.ri_system_time;
+            let children_ticks = usage.ri_child_user_time + usage.ri_child_system_time;
+            (
+                Some(ticks_to_ns(usage.ri_proc_start_abstime, timebase)),
+                from_rusage(usage.ri_phys_footprint),
+                from_rusage(ticks_to_ns(own_ticks, timebase)),
+                from_rusage(ticks_to_ns(children_ticks, timebase)),
+            )
+        }
+        Err(error) if still_there(&error, pid) => (None, None, None, None),
+        Err(_) => return None,
+    };
 
     Some(ProcessSample {
         id: id_from(info),
@@ -203,6 +239,31 @@ fn read(info: &KinfoProc, timebase: mach_timebase_info_data_t) -> Option<Process
         cpu_ns,
         children_cpu_ns,
     })
+}
+
+/// Like libproc's `pidrusage`, but keeps macOS's error code.
+fn rusage(pid: i32) -> io::Result<libc::rusage_info_v1> {
+    // SAFETY: it only holds numbers, so all zeros is a valid value.
+    let mut usage: libc::rusage_info_v1 = unsafe { std::mem::zeroed() };
+    // SAFETY: with this version number, macOS writes one `rusage_info_v1` into `usage`.
+    let result =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V1, (&raw mut usage).cast()) };
+    if result == 0 {
+        Ok(usage)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether macOS won't let us see this process, because it's another user's.
+fn is_hidden(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether a process is still running after we couldn't read its usage. If it's hidden, it has
+/// to be there. For any other error we ask again, because it could mean anything.
+fn still_there(error: &io::Error, pid: i32) -> bool {
+    is_hidden(error) || kproc_info_raw(pid).is_ok()
 }
 
 fn from_rusage(value: u64) -> Option<Reading> {
@@ -229,11 +290,40 @@ fn ticks_to_ns(ticks: u64, timebase: mach_timebase_info_data_t) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn a_list_that_does_not_fit_is_not_cut_short() {
         assert!(list_up_to(10).unwrap().is_none());
         assert!(list().unwrap().len() > 10);
+    }
+
+    // Skipping the second question depends on macOS using these errors.
+    #[test]
+    fn usage_errors_tell_hidden_and_gone_processes_apart() {
+        let own_pid = std::process::id() as i32;
+        assert!(rusage(own_pid).unwrap().ri_phys_footprint > 0);
+        // launchd belongs to root.
+        assert!(is_hidden(&rusage(1).unwrap_err()));
+
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let gone = child.id() as i32;
+        let error = rusage(gone).unwrap_err();
+        assert!(!is_hidden(&error));
+        assert!(!still_there(&error, gone));
+    }
+
+    #[test]
+    fn any_other_usage_error_is_checked() {
+        let own_pid = std::process::id() as i32;
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        for code in [libc::ESRCH, libc::EINVAL, libc::EIO] {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(still_there(&error, own_pid));
+            assert!(!still_there(&error, child.id() as i32));
+        }
     }
 
     #[test]
