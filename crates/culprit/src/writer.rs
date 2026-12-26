@@ -39,7 +39,7 @@ pub struct Status {
     /// Rows that aren't saved yet, plus one for each summary.
     pub waiting_rows: usize,
     pub waiting_gaps: usize,
-    /// Why the last save failed. `None` once one works.
+    /// Why the last save failed, without any paths. `None` once one works.
     pub save_problem: Option<String>,
     /// The same for the last cleanup.
     pub cleanup_problem: Option<String>,
@@ -275,7 +275,7 @@ impl<D: Database> Worker<D> {
                 Ok(false) => now + CLEAN_UP_EVERY,
                 Err(_) => now + SAVE_EVERY,
             };
-            self.shared.lock().cleanup_problem = more.err().map(|error| format!("{error:?}"));
+            self.shared.lock().cleanup_problem = more.err().map(|error| error.to_string());
             return true;
         }
         false
@@ -341,7 +341,7 @@ impl<D: Database> Worker<D> {
                 return Ok(true);
             }
         }
-        state.save_problem = Some(format!("{error:?}"));
+        state.save_problem = Some(error.to_string());
         state.queue.put_back(batch);
         Err(error)
     }
@@ -389,7 +389,7 @@ impl<D: Database> Worker<D> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::queue::tests::{at, gap, summary, window};
     use super::queue::{MOST_ROWS, MOST_SUMMARIES};
     use super::*;
@@ -731,7 +731,7 @@ mod tests {
             gaps: 1,
         };
         assert_eq!(bench.run_at(60), [all(3), Call::CleanUp]);
-        for problem in ["DiskFull", "Full", "the disk is gone", "the disk is gone"] {
+        for problem in ["DiskFull", "another program", "macOS", "macOS"] {
             let state = bench.shared.lock();
             assert!(state.save_problem.as_ref().unwrap().contains(problem));
             assert_eq!((state.queue.rows(), state.queue.gaps()), (6, 1));
@@ -953,12 +953,17 @@ mod tests {
         assert!(failed, "{stopped:?}");
     }
 
-    #[test]
-    fn sampling_goes_on_after_the_writer_crashed() {
+    pub(crate) fn crashed_writer() -> Writer {
         let writer = writer(None, |_| panic!("on purpose"));
         while writer.status().is_running {
             thread::sleep(Duration::from_millis(1));
         }
+        writer
+    }
+
+    #[test]
+    fn a_crashed_writer_never_holds_up_sampling() {
+        let writer = crashed_writer();
         for n in 0..3_000 {
             writer.add(window(n * 10, 9), None);
         }

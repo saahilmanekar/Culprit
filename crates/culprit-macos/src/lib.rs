@@ -5,4 +5,5 @@ pub mod allocation;
 pub mod apps;
 pub mod clock;
 pub mod process;
+pub mod signals;
 pub mod system;

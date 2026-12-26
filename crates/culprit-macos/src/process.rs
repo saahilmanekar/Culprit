@@ -1,14 +1,14 @@
 use crate::clock;
 use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample, Reading, Scan, Source};
 use libproc::kinfo::{KProcInfo, KinfoProc};
-use libproc::pid_rusage::{RUsageInfoV1, pidrusage};
+use libproc::pid_rusage::{RUsageInfoV1, RUsageInfoV4, pidrusage};
 use libproc::proc_pid::{self, kproc_info_raw};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::num::NonZeroU32;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{io, ptr};
 
 // SZOMB in macOS's <sys/proc.h>.
@@ -124,6 +124,35 @@ fn sort_parents_first(listed: &mut [KinfoProc]) {
         }
         depth
     });
+}
+
+/// What this program has used since it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnUsage {
+    pub cpu: Duration,
+    /// In bytes, like the next two.
+    pub footprint: u64,
+    pub highest_footprint: u64,
+    /// What it wrote to files. The SSD itself can write less or more than that. We don't use
+    /// `ri_diskio_byteswritten`, because it misses what macOS writes to the disk later.
+    pub logical_writes: u64,
+}
+
+pub fn own_usage() -> Option<OwnUsage> {
+    let usage = pidrusage::<RUsageInfoV4>(std::process::id() as i32).ok()?;
+    let ticks = usage.ri_user_time + usage.ri_system_time;
+    Some(OwnUsage {
+        cpu: Duration::from_nanos(ticks_to_ns(ticks, timebase())),
+        footprint: usage.ri_phys_footprint,
+        highest_footprint: usage.ri_lifetime_max_phys_footprint,
+        logical_writes: usage.ri_logical_writes,
+    })
+}
+
+/// The user this program runs as.
+pub fn user_id() -> u32 {
+    // SAFETY: this only returns a number, and it can't fail.
+    unsafe { libc::geteuid() }
 }
 
 /// Reads how many processes macOS allows at once.
