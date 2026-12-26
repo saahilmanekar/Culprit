@@ -1,12 +1,13 @@
 use crate::child_cpu::ChildCpu;
 use crate::clock::Timestamp;
+use crate::contention;
 use crate::groups::{Groups, ProcessGroups};
 use crate::process::Scan;
 use crate::ring::{Ring, RingError};
 use crate::sessions::Sessions;
 use crate::summaries::{Finished, Summaries, Summary};
 use crate::system::SystemSample;
-use crate::usage::{Usage, measure};
+use crate::usage::{Interval, Usage, measure};
 
 /// The ring together with the live accounting.
 ///
@@ -70,12 +71,19 @@ impl History {
         let missed = self.ring.missed_since();
         let next_sessions = self.sessions.advance(&scan);
         let (next_groups, groups) = self.groups.advance(&scan, &next_sessions, &self.bundle_id);
-        self.ring.add_scan(&scan, &groups)?;
+        let contention = self.last_scan.as_ref().and_then(|last| {
+            let interval = Interval::between(&last.time, missed, &scan.time);
+            contention::measure(last, &interval, &scan)
+        });
+        self.ring.add_scan(&scan, &groups, contention)?;
         self.sessions = next_sessions;
         self.groups = next_groups;
 
         let usage = match &self.last_scan {
-            Some(last) => Some(measure(last, missed, &scan, &mut self.children)),
+            Some(last) => {
+                let children = &mut self.children;
+                Some(measure(last, missed, &scan, contention, children))
+            }
             None => {
                 self.children.update(&scan);
                 None
@@ -154,6 +162,7 @@ mod tests {
             footprint: None,
             cpu_ns: None,
             children_cpu_ns: None,
+            scheduling: None,
         }
     }
 

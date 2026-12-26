@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::Helper;
+use common::{Helper, as_stored};
 use culprit_core::child_cpu::FoundCpu;
 use culprit_core::history::History;
 use culprit_core::replay::ReplayKind;
@@ -44,7 +44,7 @@ fn real_scans_replay_the_same_as_live() {
             continue;
         }
         let added = history.add_scan(scan.clone()).unwrap();
-        live.push((scan, added.groups, added.usage));
+        live.push((as_stored(scan), added.groups, added.usage));
     }
 
     let replay = history.ring().replay();

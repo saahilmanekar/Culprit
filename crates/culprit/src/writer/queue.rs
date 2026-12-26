@@ -348,6 +348,7 @@ pub(super) mod tests {
             unmeasured: None,
             rest: None,
             mac: MacUse::default(),
+            contention: Default::default(),
         }
     }
 

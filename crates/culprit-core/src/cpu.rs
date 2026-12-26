@@ -135,6 +135,7 @@ mod tests {
                 source: Source::PidRusage,
             }),
             children_cpu_ns: None,
+            scheduling: None,
         }
     }
 

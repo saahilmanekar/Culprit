@@ -317,6 +317,7 @@ mod tests {
             footprint: None,
             cpu_ns: reading(own_ns),
             children_cpu_ns: reading(children_ns),
+            scheduling: None,
         }
     }
 
@@ -324,6 +325,7 @@ mod tests {
         ProcessSample {
             cpu_ns: None,
             children_cpu_ns: None,
+            scheduling: None,
             ..process(pid, parent_pid, 0, 0)
         }
     }

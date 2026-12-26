@@ -86,6 +86,7 @@ fn process(number: u64, path: &str) -> ProcessSample {
         footprint: reading,
         cpu_ns: reading,
         children_cpu_ns: reading,
+        scheduling: None,
     }
 }
 
@@ -141,7 +142,7 @@ fn fill(name: &str, count: u64, new: u64, scans: u64, path: &str, group: &Group)
         let groups: ProcessGroups = ids.map(|id| (id, group.clone())).collect();
         let before = ALLOCATED.get();
         PEAK.set(before);
-        ring.add_scan(&scan, &groups).unwrap();
+        ring.add_scan(&scan, &groups, None).unwrap();
         most_extra = most_extra.max(PEAK.get() - before);
         drop((scan, groups));
 
@@ -297,6 +298,7 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
                 .keys()
                 .map(|id| (*id, Some(FoundCpu::SetAside { ns: 1 })))
                 .collect(),
+            contention: None,
         });
         let before = ALLOCATED.get();
         PEAK.set(before);

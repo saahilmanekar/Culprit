@@ -121,6 +121,7 @@ mod tests {
             footprint: None,
             cpu_ns: None,
             children_cpu_ns: None,
+            scheduling: None,
         }
     }
 
@@ -377,6 +378,7 @@ mod tests {
     fn childrens_cpu_stays_out_of_the_total() {
         let claude = ProcessSample {
             children_cpu_ns: reading(5_000),
+            scheduling: None,
             ..using(400, 10, agent(60, 1, 200))
         };
         let tree = ProcessTree::new([&claude]);

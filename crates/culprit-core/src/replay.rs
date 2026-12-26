@@ -91,6 +91,7 @@ impl<I: Iterator<Item = Result<StoredScan, RecordError>>> Replay<I> {
             &before.scan,
             before.missed_after,
             &now.scan,
+            now.contention,
             &mut self.children,
         );
         if let Some((time, running)) = &self.first {
@@ -163,6 +164,7 @@ mod tests {
             footprint: None,
             cpu_ns: reading(0),
             children_cpu_ns: reading(children * SECOND),
+            scheduling: None,
         }
     }
 
@@ -185,6 +187,7 @@ mod tests {
         Ok(StoredScan {
             scan,
             groups: ProcessGroups::new(),
+            contention: None,
             missed_after: Missed::default(),
         })
     }

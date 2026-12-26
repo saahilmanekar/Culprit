@@ -220,6 +220,7 @@ impl World {
                 footprint: reading(process.own_ns / 10 + 1),
                 cpu_ns: reading(process.own_ns),
                 children_cpu_ns: reading(process.children_ns),
+                scheduling: None,
             });
         }
         Scan {

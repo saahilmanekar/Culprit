@@ -249,6 +249,7 @@ impl IdentityTable {
             footprint: unpack_reading(record.footprint, record.footprint_source)?,
             cpu_ns: unpack_reading(record.cpu_ns, record.cpu_source)?,
             children_cpu_ns: unpack_reading(record.children_cpu_ns, record.children_cpu_source)?,
+            scheduling: None,
         })
     }
 
@@ -380,6 +381,7 @@ mod tests {
             footprint: reading(3_000_000),
             cpu_ns: reading(SECOND),
             children_cpu_ns: reading(0),
+            scheduling: None,
         }
     }
 
