@@ -45,7 +45,7 @@ pub struct Status {
     pub cleanup_problem: Option<String>,
 }
 
-/// How stopping went. Unless it's `Clean`, the next start records an `Unexplained` gap.
+/// How stopping went. Unless it's `Clean`, expect the next start to record an `Unexplained` gap.
 #[derive(Debug)]
 pub enum Stopped {
     /// Everything was saved, and the database is closed.
@@ -53,7 +53,7 @@ pub enum Stopped {
     /// Something couldn't be saved. The database is closed.
     Failed(StoreError),
     /// We gave up waiting, but the writer can still be using the database. No other program may
-    /// open it until this process has ended.
+    /// open it until this process has ended. If it finishes before that, it still records the stop.
     StillWriting,
     /// The writer had already crashed.
     Died,
