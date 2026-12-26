@@ -7,7 +7,7 @@ use rusqlite::Row;
 use std::collections::BTreeSet;
 
 /// The most that fits in one save.
-pub(super) const MOST_GAPS: usize = 64;
+pub const MOST_GAPS: usize = 64;
 
 /// The number a reason has on disk. Never change one or use it for something else. A new reason
 /// gets the next power of two.
@@ -64,11 +64,19 @@ impl Store {
 
     /// Call this last, once everything else is saved. Without it, the next start can't tell
     /// this from a crash.
-    pub fn record_stop(&mut self, now: &Timestamp) -> Result<(), StoreError> {
+    ///
+    /// `unfinished` are gaps inside the summary that was still open. They're part of the time
+    /// the stop is recorded for, so they have to be saved together with it.
+    pub fn record_stop(
+        &mut self,
+        now: &Timestamp,
+        unfinished: &[RecordingGap],
+    ) -> Result<(), StoreError> {
         let last = self.last_saved()?;
         let start = last.map_or_else(|| now.clone(), |last| last.time);
-        let gap = RecordingGap::new(Reason::Stopped, Some(start), Some(now.clone()));
-        self.save_with_gaps(&[], &[], &[gap])
+        let stop = RecordingGap::new(Reason::Stopped, Some(start), Some(now.clone()));
+        // The stop goes last, or the next start wouldn't take it for one.
+        self.save_with_gaps(&[], &[], &[unfinished, &[stop]].concat())
     }
 
     /// All of them, in the order they were saved.
@@ -430,7 +438,7 @@ mod tests {
         store
             .save(&[with(100, "one", &app)], &[with(60, "one", &app)])
             .unwrap();
-        store.record_stop(&time(118, "one")).unwrap();
+        store.record_stop(&time(118, "one"), &[]).unwrap();
         let stop = store.gaps().unwrap().pop().unwrap();
         assert_eq!(reasons(&stop), [Reason::Stopped]);
         assert_eq!(
@@ -495,7 +503,7 @@ mod tests {
 
         // Stopped, and then the Mac restarted. The new boot counts as newer, whatever its clocks
         // and dates say.
-        store.record_stop(&time(9, "two")).unwrap();
+        store.record_stop(&time(9, "two"), &[]).unwrap();
         store.close().unwrap();
         let (store, gap) = start(&place, &time(1, "three"));
         let gap = gap.unwrap();
@@ -512,13 +520,13 @@ mod tests {
         let place = Place::new("gap-after-stop");
         let (mut store, _) = start(&place, &time(0, "one"));
         // It ran too briefly to save anything, but the stop is still there.
-        store.record_stop(&time(4, "one")).unwrap();
+        store.record_stop(&time(4, "one"), &[]).unwrap();
         let (mut store, gap) = start(&place, &time(20, "one"));
         assert_eq!(reasons(&gap.unwrap()), [Reason::NotRunning]);
 
         // Another run couldn't read its boot ID, so its gap can't be put in order. It did run
         // after the stop, so we can't say that nothing did.
-        store.record_stop(&time(30, "one")).unwrap();
+        store.record_stop(&time(30, "one"), &[]).unwrap();
         let mut unknown = lost(35, 45, "one");
         for time in [&mut unknown.start, &mut unknown.end] {
             time.as_mut().unwrap().boot_id = None;
@@ -528,6 +536,31 @@ mod tests {
         let gap = gap.unwrap();
         assert_eq!(reasons(&gap), [Reason::Unexplained]);
         assert_eq!(gap.start, Some(time(30, "one")));
+    }
+
+    #[test]
+    fn a_stop_covers_a_gap_in_the_open_window() {
+        let place = Place::new("gap-open-window");
+        let (mut store, _) = start(&place, &time(0, "one"));
+        store
+            .save(&[with(10, "one", &[app("com.thing")])], &[])
+            .unwrap();
+        // The open window began at 20, and scans were missed from 24 to 28.
+        let missed = RecordingGap {
+            reasons: BTreeSet::from([Reason::MissedScans]),
+            ..lost(24, 28, "one")
+        };
+        let missed = [missed];
+        store.record_stop(&time(31, "one"), &missed).unwrap();
+        let [first, stop] = &store.gaps().unwrap()[..] else {
+            panic!("not two gaps");
+        };
+        assert_eq!(*first, missed[0]);
+        assert_eq!(reasons(stop), [Reason::Stopped]);
+        assert_eq!(stop.start, Some(time(20, "one")));
+
+        let (_, gap) = start(&place, &time(40, "one"));
+        assert_eq!(reasons(&gap.unwrap()), [Reason::NotRunning]);
     }
 
     #[test]

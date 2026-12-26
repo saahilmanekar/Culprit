@@ -2,7 +2,8 @@ mod gaps;
 mod limits;
 mod summaries;
 
-pub use summaries::{SavedKind, SavedWorkload};
+pub use gaps::MOST_GAPS;
+pub use summaries::{MOST_MINUTES, MOST_WINDOWS, SavedKind, SavedWorkload};
 
 use crate::groups::AppId;
 use limits::Limits;
@@ -13,6 +14,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// "CULP". Marks a database as ours. Never change it.
 const MARK: i32 = 0x4355_4C50;
@@ -24,6 +26,9 @@ const FORMAT: i32 = 1;
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// Where the header has the mark, as a big-endian number.
 const MARK_AT: usize = 68;
+
+/// How long to wait for another program that's using the database, before it's an error.
+const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
 /// The database file on disk, where finished summaries are kept.
 ///
@@ -118,6 +123,17 @@ impl Store {
             limits,
             app_folders: HashMap::new(),
         })
+    }
+
+    /// Whether each save waits until it's really on the disk. That makes it much slower, but it
+    /// should then survive a forced restart or a power failure. Without it, macOS decides when
+    /// that happens, so the last saves can be lost.
+    pub fn force_writes(&mut self, on: bool) -> Result<(), StoreError> {
+        // The kind of wait goes first, so a save never waits in a way that proves nothing.
+        self.db.pragma_update(None, "fullfsync", on)?;
+        let synchronous = if on { "full" } else { "normal" };
+        self.db.pragma_update(None, "synchronous", synchronous)?;
+        Ok(())
     }
 
     /// Dropping it closes it too, but then nobody hears about errors.
@@ -217,6 +233,7 @@ fn connect(path: &Path, limits: Limits) -> Result<Connection, StoreError> {
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let db = Connection::open_with_flags(path, flags)?;
+    db.busy_timeout(LONGEST_WAIT)?;
 
     // SQLite answers with the mode it really uses.
     let mode: String = db.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
@@ -407,6 +424,23 @@ mod tests {
         fill(&store);
         store.close().unwrap();
         assert_eq!(sum(&place.open().unwrap()), 500_500);
+    }
+
+    #[test]
+    fn only_forces_writes_while_told_to() {
+        let place = Place::new("force");
+        let mut store = place.open().unwrap();
+        let settings = |store: &Store| {
+            ["synchronous", "fullfsync", "checkpoint_fullfsync"]
+                .map(|name| store.db.pragma_query_value(None, name, |row| row.get(0)))
+                .map(Result::<i64, _>::unwrap)
+        };
+        // 1 is normal and 2 is full.
+        assert_eq!(settings(&store), [1, 0, 1]);
+        store.force_writes(true).unwrap();
+        assert_eq!(settings(&store), [2, 1, 1]);
+        store.force_writes(false).unwrap();
+        assert_eq!(settings(&store), [1, 0, 1]);
     }
 
     #[test]
@@ -653,6 +687,8 @@ mod tests {
             // In memory.
             assert_eq!(number("temp_store"), 2);
             assert_eq!(number("foreign_keys"), 1);
+            // One second.
+            assert_eq!(number("busy_timeout"), 1_000);
             // 180 MB, in pages of 4 KiB.
             assert_eq!(number("max_page_count"), 43_945);
             assert_eq!(number("application_id"), i64::from(MARK));

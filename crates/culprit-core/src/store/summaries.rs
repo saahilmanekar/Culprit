@@ -51,8 +51,8 @@ pub(super) const MINUTES: Tables = Tables {
 };
 
 /// The most that fits in one save. SQLite's extra files grow with it.
-const MOST_WINDOWS: usize = 12;
-const MOST_MINUTES: usize = 2;
+pub const MOST_WINDOWS: usize = 12;
+pub const MOST_MINUTES: usize = 2;
 
 /// Who used something, in a summary that was read back.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

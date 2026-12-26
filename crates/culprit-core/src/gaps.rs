@@ -137,7 +137,13 @@ impl RecordingGap {
     pub fn combine(&mut self, later: Self) {
         self.complete = self.continues_in(&later);
         self.reasons.extend(later.reasons);
-        self.end = later.end;
+        // The later one can start before this one, or end before it does.
+        if is_before(&later.start, &self.start) {
+            self.start = later.start;
+        }
+        if !is_before(&later.end, &self.end) {
+            self.end = later.end;
+        }
         for (total, more) in [
             (&mut self.combined, later.combined),
             (&mut self.windows, later.windows),
@@ -148,6 +154,18 @@ impl RecordingGap {
         ] {
             *total = total.saturating_add(more);
         }
+    }
+}
+
+/// `false` if we can't tell.
+fn is_before(time: &Option<Timestamp>, other: &Option<Timestamp>) -> bool {
+    match (time, other) {
+        (Some(time), Some(other)) => {
+            time.boot_id.is_some()
+                && time.boot_id == other.boot_id
+                && time.total_ns < other.total_ns
+        }
+        _ => false,
     }
 }
 
@@ -272,6 +290,17 @@ mod tests {
         let mut after = dropped(10, 20);
         after.start.as_mut().unwrap().boot_id = None;
         assert!(!before.continues_in(&after));
+    }
+
+    #[test]
+    fn combining_covers_both_even_if_one_is_inside_the_other() {
+        for (start, end) in [(10, 20), (0, 20), (10, 30), (0, 30)] {
+            let mut both = dropped(start, end);
+            both.combine(dropped(5, 25));
+            assert!(!both.complete);
+            let expected = (Some(time(start.min(5), 0)), Some(time(end.max(25), 0)));
+            assert_eq!((both.start, both.end), expected);
+        }
     }
 
     #[test]

@@ -8,3 +8,6 @@ repository.workspace = true
 [dependencies]
 culprit-core.workspace = true
 culprit-macos.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
