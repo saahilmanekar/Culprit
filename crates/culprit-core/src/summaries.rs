@@ -6,10 +6,12 @@ use crate::heap_size::HeapSize;
 use crate::memory::memory_rates;
 use crate::process::{ProcessId, ProcessSample, Scan, Source};
 use crate::ring::Missed;
+use crate::safe_name::SafeName;
 use crate::system::{CoreTicks, Pressure, SystemSample};
 use crate::usage::{Interval, Usage};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
 use std::num::NonZeroU32;
 
 /// Windows are meant to be 10 s, but scans can be slightly early or late. Waiting for the full
@@ -71,8 +73,11 @@ pub struct Finished {
 ///
 /// It keeps amounts and what they were measured over, so windows of different lengths can be
 /// combined without averaging averages.
+///
+/// `W` says who a workload is. Summaries read back from disk have less to go by, because paths
+/// aren't saved.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Summary {
+pub struct Summary<W: Eq + Hash = Group> {
     /// The scan the first step starts from. Its own readings aren't in this window.
     pub start: Timestamp,
     pub end: Timestamp,
@@ -91,7 +96,11 @@ pub struct Summary {
     pub interrupted_by: Option<Interval>,
     /// Only workloads that were in at least one of the scans, and aren't in `other`,
     /// `unmeasured` or `rest`.
-    pub workloads: HashMap<Group, Workload>,
+    pub workloads: HashMap<W, Workload>,
+    /// The names of single processes in `workloads`, for saving. They're kept here because the
+    /// ring can drop a process before its summary is saved. A process whose name we don't know
+    /// isn't in here, and it's empty in summaries read back from disk.
+    pub names: HashMap<ProcessId, SafeName>,
     /// Single processes that looked small for as long as we saw them, all together. That's not
     /// a promise that they were: see `Workload::unconfirmed_exits`. Together they can be big.
     pub other: Option<Workload>,
@@ -145,12 +154,12 @@ pub struct Workload {
     pub memory: MemoryUse,
     pub found_cpu: FoundTotals,
     /// Only until the window ends, when some workloads are put together.
-    steps: Vec<Step>,
+    pub(crate) steps: Vec<Step>,
 }
 
 /// What a workload used in one step.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Step {
+pub(crate) struct Step {
     awake_ns: u64,
     processes: u32,
     cpu_ns: Option<u64>,
@@ -323,6 +332,10 @@ impl Summaries {
 
         let maps = open().map(|summary| summary.workloads.capacity());
         let maps = maps.map(|capacity| heap_size.map::<Group, Workload>(capacity));
+        let name_maps = open().map(|summary| summary.names.capacity());
+        let name_maps = name_maps.map(|capacity| heap_size.map::<ProcessId, SafeName>(capacity));
+        let names = open().flat_map(|summary| summary.names.values());
+        let names = names.map(|name| heap_size.text(name.as_str()));
         let mut seen = HashSet::new();
         let groups = open().flat_map(|summary| summary.workloads.keys());
         let text = groups
@@ -343,6 +356,8 @@ impl Summaries {
         size_of::<Self>()
             + heap_size.list::<Listed>(self.listed.capacity())
             + maps.sum::<usize>()
+            + name_maps.sum::<usize>()
+            + names.sum::<usize>()
             + text.sum::<usize>()
             + boot_ids.sum::<usize>()
             + sources.sum::<usize>()
@@ -373,6 +388,7 @@ impl Summary {
             missed: Missed::default(),
             interrupted_by: None,
             workloads: HashMap::new(),
+            names: HashMap::new(),
             other: None,
             unmeasured: None,
             rest: None,
@@ -402,6 +418,9 @@ impl Summary {
         self.rest = Rest::take_from(rows);
         // Usually most rows are gone now.
         rows.shrink_to_fit();
+        self.names
+            .retain(|id, _| rows.contains_key(&Group::Single(*id)));
+        self.names.shrink_to_fit();
         for row in rows.values_mut() {
             row.steps = Vec::new();
         }
@@ -422,6 +441,7 @@ impl Summary {
             let total = self.workloads.entry(group.clone()).or_default();
             total.add_later(row);
         }
+        self.names.extend(later.names.clone());
         if let Some(other) = &later.other {
             self.other.get_or_insert_default().add_later(other);
         }
@@ -454,6 +474,9 @@ impl Summary {
         for process in &scan.processes {
             let group = &groups[&process.id];
             members.entry(group).or_default().push(process);
+            if matches!(group, Group::Single(_)) {
+                self.note_name(process);
+            }
         }
         for (group, processes) in members {
             let workload = self.workloads.entry(group.clone()).or_default();
@@ -478,6 +501,22 @@ impl Summary {
                 workload.unconfirmed_exits += 1;
             }
         }
+    }
+
+    /// Keeps the newest name, because it changes when a process starts running another program.
+    fn note_name(&mut self, process: &ProcessSample) {
+        // macOS cuts their names short.
+        if process.zombie {
+            return;
+        }
+        let known = self.names.get(&process.id);
+        if known.is_some_and(|known| known.as_str() == process.name) {
+            return;
+        }
+        match SafeName::new(&process.name) {
+            Some(name) => self.names.insert(process.id, name),
+            None => self.names.remove(&process.id),
+        };
     }
 }
 
@@ -989,6 +1028,81 @@ mod tests {
         assert_eq!(brief.cpu.peak_cores, Some(0.5));
         assert_eq!(brief.memory.average(), Some(1e9));
         assert_eq!(brief.unconfirmed_exits, 1);
+    }
+
+    fn named(name: &str, process: ProcessSample) -> ProcessSample {
+        ProcessSample {
+            name: name.to_string(),
+            ..process
+        }
+    }
+
+    #[test]
+    fn names_outlive_the_ring() {
+        // The ring only has room for a few scans, so it forgets the brief process long before the
+        // minute ends.
+        let mut history = History::with_limit(3_000, |bytes| bytes, |_| None);
+        let mut finished = Vec::new();
+        for turn in 0..31 {
+            let mut processes = vec![process("/bin/zsh", 7, turn, GB)];
+            if turn == 2 {
+                let brief = named("brief", process("/opt/bin/brief", 12, 1, GB));
+                processes.push(started_at(START + 3, brief));
+            }
+            let added = history.add_scan(scan(START + 2 * turn, processes)).unwrap();
+            finished.push((added.summary, added.minute));
+        }
+        let stored = history.ring().scans().map(Result::unwrap);
+        let ids: HashSet<_> = stored
+            .flat_map(|stored| stored.scan.processes.into_iter().map(|p| p.id.pid))
+            .collect();
+        assert_eq!(ids, HashSet::from([7]));
+
+        let window = finished[5].0.as_ref().unwrap();
+        let minute = finished[30].1.as_ref().unwrap();
+        for summary in [window, minute] {
+            let name = |pid| {
+                let id = ProcessId {
+                    pid,
+                    started_at_us: 1,
+                };
+                summary.names[&id].as_str()
+            };
+            assert_eq!((name(7), name(12)), ("test", "brief"));
+            assert_eq!(summary.names.len(), 2);
+        }
+    }
+
+    #[test]
+    fn only_keeps_names_that_are_needed_and_safe() {
+        let zombie = |process| ProcessSample {
+            zombie: true,
+            path: None,
+            ..process
+        };
+        // PID 7 starts another program, 8 becomes a zombie with a shortened name, 9 ends up with
+        // a name we can't use, 10 belongs to an app, and 11 is small.
+        let scans = (0..6).map(|turn| {
+            let big = |name, pid| named(name, process("/opt/bin/tool", pid, turn, GB));
+            let processes = vec![
+                big(if turn < 3 { "sh" } else { "node" }, 7),
+                if turn < 5 {
+                    big("a-name-longer-than-16", 8)
+                } else {
+                    zombie(big("a-name-longer-th", 8))
+                },
+                big(if turn < 3 { "good" } else { "/Users/me/tool" }, 9),
+                named("compiler", process(BUILD, 10, turn, GB)),
+                named("small", process("/opt/bin/small", 11, 0, 1)),
+            ];
+            scan(START + 2 * turn, processes)
+        });
+        let summary = only_summary(scans.collect());
+        assert!(summary.other.is_some());
+        let names = summary.names.iter();
+        let names: BTreeMap<_, _> = names.map(|(id, name)| (id.pid, name.as_str())).collect();
+        let expected = [(7, "node"), (8, "a-name-longer-than-16")];
+        assert_eq!(names, BTreeMap::from(expected));
     }
 
     #[test]
