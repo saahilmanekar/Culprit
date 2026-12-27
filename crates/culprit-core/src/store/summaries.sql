@@ -67,6 +67,22 @@ CREATE TABLE {summaries} (
     mac_pressure_samples INTEGER NOT NULL,
     mac_swap_used INTEGER,
 
+    -- Programs waiting for a core. See contention.rs. The slowdown is runnable / cpu. The counts
+    -- are one for each process in each measured step. Contended steps go by limits that can
+    -- change, so for a judgment, start from the amounts.
+    contention_steps INTEGER NOT NULL,
+    contention_judged_steps INTEGER NOT NULL,
+    contention_contended_steps INTEGER NOT NULL,
+    contention_cpu_ns INTEGER,
+    contention_runnable_ns INTEGER,
+    contention_highest_slowdown REAL,
+    contention_counted INTEGER NOT NULL,
+    contention_mostly_idle INTEGER NOT NULL,
+    contention_low_priority INTEGER NOT NULL,
+    contention_unavailable INTEGER NOT NULL,
+    contention_invalid INTEGER NOT NULL,
+    contention_gone INTEGER NOT NULL,
+
     -- Saving the same one twice must not count it twice.
     UNIQUE (boot, start_awake_ns)
 ) STRICT;

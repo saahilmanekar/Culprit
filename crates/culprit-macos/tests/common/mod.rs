@@ -1,3 +1,4 @@
+use culprit_core::process::Scan;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
@@ -33,4 +34,13 @@ impl Drop for Helper {
         unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
         let _ = self.child.wait();
     }
+}
+
+/// What the ring gives back for a scan. It only keeps what was worked out from the scheduling.
+#[allow(dead_code, reason = "not every test file needs it")]
+pub fn as_stored(mut scan: Scan) -> Scan {
+    for process in &mut scan.processes {
+        process.scheduling = None;
+    }
+    scan
 }

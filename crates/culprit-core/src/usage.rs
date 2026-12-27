@@ -1,5 +1,6 @@
 use crate::child_cpu::{ChildCpu, FoundCpu};
-use crate::clock::{Gap, gap};
+use crate::clock::{Gap, Timestamp, gap};
+use crate::contention::Contention;
 use crate::cpu::process_rates;
 use crate::process::{ProcessId, Scan};
 use crate::ring::Missed;
@@ -17,6 +18,13 @@ pub struct Interval {
 }
 
 impl Interval {
+    pub(crate) fn between(before: &Timestamp, missed: Missed, after: &Timestamp) -> Self {
+        Self {
+            gap: gap(before, after),
+            missed,
+        }
+    }
+
     /// Whether this was a normal gap between scans. If not, anything measured over it can hide
     /// what happened in between, so don't treat it as strong evidence.
     pub fn is_continuous(&self) -> bool {
@@ -36,6 +44,9 @@ pub struct Usage {
     pub average_cores: HashMap<ProcessId, Option<f64>>,
     /// CPU of exited children that we hadn't counted.
     pub found_cpu: HashMap<ProcessId, Option<FoundCpu>>,
+    /// `None` if it couldn't be measured. A replay takes it from live, because the ring doesn't
+    /// have what it's made from.
+    pub contention: Option<Contention>,
 }
 
 /// Works out what was used between two scans. Live results and replays both come from here.
@@ -43,14 +54,13 @@ pub(crate) fn measure(
     before: &Scan,
     missed: Missed,
     after: &Scan,
+    contention: Option<Contention>,
     children: &mut ChildCpu,
 ) -> Usage {
     Usage {
-        interval: Interval {
-            gap: gap(&before.time, &after.time),
-            missed,
-        },
+        interval: Interval::between(&before.time, missed, &after.time),
         average_cores: process_rates(before, after),
         found_cpu: children.update(after),
+        contention,
     }
 }

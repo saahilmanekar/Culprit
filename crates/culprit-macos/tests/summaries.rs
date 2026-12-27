@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::Helper;
+use common::{Helper, as_stored};
 use culprit_core::groups::{AppId, Group, ProcessGroups};
 use culprit_core::history::{Added, History};
 use culprit_core::process::{ProcessId, ProcessSample, Scan};
@@ -344,7 +344,10 @@ fn check_replay(history: &History, live: &[(Scan, Added)]) -> (usize, usize) {
     let replayed: Vec<_> = history.ring().replay().map(Result::unwrap).collect();
     let live = &live[live.len() - stored.len()..];
     for (replayed, (scan, added)) in replayed.iter().zip(&live[1..]) {
-        assert_eq!((&replayed.scan, &replayed.groups), (scan, &added.groups));
+        assert_eq!(
+            (&replayed.scan, &replayed.groups),
+            (&as_stored(scan.clone()), &added.groups)
+        );
         assert_eq!(Some(&replayed.usage), added.usage.as_ref());
     }
     assert_eq!(replayed.len(), live.len() - 1);

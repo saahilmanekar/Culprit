@@ -55,6 +55,18 @@ pub struct ProcessSample {
     /// Nanoseconds used by children that exited and were reaped, including their own
     /// children. Don't add it to `cpu_ns`: it repeats time we saw while they were running.
     pub children_cpu_ns: Option<Reading>,
+    /// From the same call as `cpu_ns`. The ring doesn't keep it, only what `Contention` makes of
+    /// it.
+    pub scheduling: Option<Scheduling>,
+}
+
+/// How a process got to use the CPU, in nanoseconds since it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scheduling {
+    /// How long its threads were running or waiting for a core, added up.
+    pub runnable_ns: u64,
+    /// The part of its CPU time that ran at background, maintenance or utility priority.
+    pub low_priority_ns: u64,
 }
 
 /// Every process on the Mac at one moment.

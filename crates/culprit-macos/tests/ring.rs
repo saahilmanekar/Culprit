@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::Helper;
+use common::{Helper, as_stored};
 use culprit_core::history::History;
 use culprit_core::process::{ProcessSample, Scan};
 use culprit_macos::allocation::allocated_size;
@@ -62,7 +62,7 @@ fn watch_change(
 
     let stored: Vec<_> = history.ring().scans().map(|s| s.unwrap().scan).collect();
     // This also compares the order of the processes.
-    assert_eq!(stored, [before, after]);
+    assert_eq!(stored, [before, after].map(as_stored));
     let replayed: Vec<_> = history.ring().replay().map(|r| r.unwrap().usage).collect();
     assert_eq!(replayed, [usage]);
     (old, new)

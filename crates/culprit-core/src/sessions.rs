@@ -223,6 +223,7 @@ mod tests {
             footprint: None,
             cpu_ns: None,
             children_cpu_ns: None,
+            scheduling: None,
         }
     }
 

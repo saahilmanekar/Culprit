@@ -2,12 +2,15 @@ use super::gaps::MOST_GAPS;
 use super::limits::{Remover, set_foreign_keys};
 use super::{Store, StoreError};
 use crate::clock::{Gap, Timestamp};
+use crate::contention::Contention;
 use crate::gaps::RecordingGap;
 use crate::groups::{AppId, Group};
 use crate::process::{ProcessId, Source};
 use crate::ring::{Missed, MissedTime, MissedTimes};
 use crate::safe_name::SafeName;
-use crate::summaries::{CpuUse, FoundTotals, MacUse, MemoryUse, Readings, Rest, Summary, Workload};
+use crate::summaries::{
+    ContentionUse, CpuUse, FoundTotals, MacUse, MemoryUse, Readings, Rest, Summary, Workload,
+};
 use crate::system::Pressure;
 use crate::usage::Interval;
 use rusqlite::types::Value;
@@ -402,12 +405,12 @@ impl Columns {
         Ok(())
     }
 
-    fn cores(&mut self, name: &str, cores: Option<f64>) -> Result<(), StoreError> {
+    fn real(&mut self, name: &str, number: Option<f64>) -> Result<(), StoreError> {
         // SQLite would quietly turn some of these into NULL.
-        if cores.is_some_and(|cores| !cores.is_finite()) {
+        if number.is_some_and(|number| !number.is_finite()) {
             return Err(StoreError::NotSavable("a number isn't a real amount"));
         }
-        self.add(name, cores);
+        self.add(name, number);
         Ok(())
     }
 
@@ -492,6 +495,7 @@ fn summary_columns(summary: &Summary) -> Result<Columns, StoreError> {
         unmeasured: _,
         rest,
         mac,
+        contention,
     } = summary;
     let mut columns = Columns::default();
     columns.time("start", start.awake_ns, start.total_ns, start.wall)?;
@@ -554,7 +558,7 @@ fn summary_columns(summary: &Summary) -> Result<Columns, StoreError> {
     columns.whole("mac_longest_gap_ns", *longest_gap_ns)?;
     columns.whole("mac_cpu_ns", measured(*cpu_ns, *cpu_measured_ns))?;
     columns.whole("mac_cpu_measured_ns", *cpu_measured_ns)?;
-    columns.cores("mac_peak_cores", *peak_cores)?;
+    columns.real("mac_peak_cores", *peak_cores)?;
     for (name, bytes) in [
         ("mac_swapped_in", swapped_in),
         ("mac_swapped_out", swapped_out),
@@ -572,6 +576,39 @@ fn summary_columns(summary: &Summary) -> Result<Columns, StoreError> {
     columns.add("mac_worst_pressure", pressure);
     columns.add("mac_pressure_samples", *pressure_samples);
     columns.whole("mac_swap_used", *swap_used)?;
+
+    let ContentionUse {
+        total,
+        measured_steps,
+        highest_slowdown,
+        judged_steps,
+        contended_steps,
+    } = contention;
+    let Contention {
+        cpu_ns,
+        runnable_ns,
+        counted,
+        mostly_idle,
+        low_priority,
+        unavailable,
+        invalid,
+        gone,
+    } = *total;
+    columns.add("contention_steps", *measured_steps);
+    columns.add("contention_judged_steps", *judged_steps);
+    columns.add("contention_contended_steps", *contended_steps);
+    columns.whole("contention_cpu_ns", measured(cpu_ns, counted.into()))?;
+    columns.whole(
+        "contention_runnable_ns",
+        measured(runnable_ns, counted.into()),
+    )?;
+    columns.real("contention_highest_slowdown", *highest_slowdown)?;
+    columns.add("contention_counted", counted);
+    columns.add("contention_mostly_idle", mostly_idle);
+    columns.add("contention_low_priority", low_priority);
+    columns.add("contention_unavailable", unavailable);
+    columns.add("contention_invalid", invalid);
+    columns.add("contention_gone", gone);
     Ok(columns)
 }
 
@@ -602,7 +639,7 @@ fn workload_columns(workload: &Workload) -> Result<Columns, StoreError> {
     } = cpu;
     columns.whole("cpu_ns", measured(*ns, *measured_ns))?;
     columns.whole("cpu_measured_ns", *measured_ns)?;
-    columns.cores("cpu_peak_cores", *peak_cores)?;
+    columns.real("cpu_peak_cores", *peak_cores)?;
     columns.readings("cpu", readings);
 
     let MemoryUse {
@@ -725,6 +762,22 @@ fn read_summary(row: &Row) -> Result<Summary<SavedWorkload>, StoreError> {
             worst_pressure: worst_pressure.transpose()?,
             pressure_samples: number(row, "mac_pressure_samples")?,
             swap_used: known(row, "mac_swap_used")?,
+        },
+        contention: ContentionUse {
+            total: Contention {
+                cpu_ns: known(row, "contention_cpu_ns")?.unwrap_or(0),
+                runnable_ns: known(row, "contention_runnable_ns")?.unwrap_or(0),
+                counted: number(row, "contention_counted")?,
+                mostly_idle: number(row, "contention_mostly_idle")?,
+                low_priority: number(row, "contention_low_priority")?,
+                unavailable: number(row, "contention_unavailable")?,
+                invalid: number(row, "contention_invalid")?,
+                gone: number(row, "contention_gone")?,
+            },
+            measured_steps: number(row, "contention_steps")?,
+            highest_slowdown: row.get("contention_highest_slowdown")?,
+            judged_steps: number(row, "contention_judged_steps")?,
+            contended_steps: number(row, "contention_contended_steps")?,
         },
     })
 }
@@ -914,6 +967,7 @@ pub(super) mod tests {
             unmeasured: None,
             rest: None,
             mac: MacUse::default(),
+            contention: ContentionUse::default(),
         }
     }
 
@@ -998,6 +1052,7 @@ pub(super) mod tests {
             footprint: None,
             cpu_ns: None,
             children_cpu_ns: None,
+            scheduling: None,
         });
         let agent = agent.unwrap();
         Group::Session(Session { root, agent })
@@ -1102,6 +1157,22 @@ pub(super) mod tests {
             pressure_samples: 82,
             swap_used: Some(83),
         };
+        summary.contention = ContentionUse {
+            total: Contention {
+                cpu_ns: 84,
+                runnable_ns: 85,
+                counted: 86,
+                mostly_idle: 87,
+                low_priority: 88,
+                unavailable: 89,
+                invalid: 90,
+                gone: 91,
+            },
+            measured_steps: 92,
+            highest_slowdown: Some(93.5),
+            judged_steps: 94,
+            contended_steps: 95,
+        };
         summary
     }
 
@@ -1176,6 +1247,18 @@ pub(super) mod tests {
                     ("mac_worst_pressure", Integer(4)),
                     ("mac_pressure_samples", Integer(82)),
                     ("mac_swap_used", Integer(83)),
+                    ("contention_cpu_ns", Integer(84)),
+                    ("contention_runnable_ns", Integer(85)),
+                    ("contention_counted", Integer(86)),
+                    ("contention_mostly_idle", Integer(87)),
+                    ("contention_low_priority", Integer(88)),
+                    ("contention_unavailable", Integer(89)),
+                    ("contention_invalid", Integer(90)),
+                    ("contention_gone", Integer(91)),
+                    ("contention_steps", Integer(92)),
+                    ("contention_highest_slowdown", Real(93.5)),
+                    ("contention_judged_steps", Integer(94)),
+                    ("contention_contended_steps", Integer(95)),
                 ],
             );
             for (kind, n) in [
@@ -1250,6 +1333,7 @@ pub(super) mod tests {
             unmeasured: summary.unmeasured,
             rest: summary.rest,
             mac: summary.mac,
+            contention: summary.contention,
         }
     }
 

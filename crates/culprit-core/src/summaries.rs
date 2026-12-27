@@ -1,5 +1,6 @@
 use crate::child_cpu::FoundCpu;
 use crate::clock::{Gap, Timestamp, gap};
+use crate::contention::Contention;
 use crate::cpu::core_usage;
 use crate::groups::{Group, ProcessGroups};
 use crate::heap_size::HeapSize;
@@ -110,6 +111,7 @@ pub struct Summary<W: Eq + Hash = Group> {
     /// Only if there were too many workloads to give each its own row.
     pub rest: Option<Rest>,
     pub mac: MacUse,
+    pub contention: ContentionUse,
 }
 
 /// Workloads that lost their own row, all together. Their usage is all here, but not who used
@@ -251,6 +253,23 @@ pub struct MacUse {
     pub swap_used: Option<u64>,
 }
 
+/// How much programs were competing for the CPU. See `Contention` for what that does and doesn't
+/// say.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContentionUse {
+    /// Added up over the steps where we could measure it, so each process counts once for every
+    /// one of them.
+    pub total: Contention,
+    pub measured_steps: u32,
+    /// The highest `Contention::slowdown` of any step. A single process can cause it while the
+    /// rest of the Mac is idle.
+    pub highest_slowdown: Option<f64>,
+    /// Steps where we also know how busy the Mac was, so we can tell if it was contended.
+    pub judged_steps: u32,
+    /// How many of those were. See `Contention::is_contended`.
+    pub contended_steps: u32,
+}
+
 impl Summaries {
     pub fn new() -> Self {
         Self::default()
@@ -278,6 +297,8 @@ impl Summaries {
         match usage.interval.gap {
             Gap::Awake { awake_ns } if cores_before == Some(scan.core_count) => {
                 window.add_step(awake_ns, scan, groups, usage, &listed_before);
+                let busy = mac.busy_share(awake_ns, scan.core_count);
+                window.contention.add_step(usage.contention.as_ref(), busy);
                 window.mac.add_later(mac);
             }
             _ => window.interrupted_by = Some(usage.interval),
@@ -393,6 +414,7 @@ impl Summary {
             unmeasured: None,
             rest: None,
             mac: MacUse::default(),
+            contention: ContentionUse::default(),
         }
     }
 
@@ -453,6 +475,7 @@ impl Summary {
             self.rest.get_or_insert_default().add_later(rest);
         }
         self.mac.add_later(later.mac.clone());
+        self.contention.add_later(&later.contention);
     }
 
     fn add_step(
@@ -736,6 +759,16 @@ impl MacUse {
         step
     }
 
+    /// How much of all cores was busy during a step. `None` if the samples don't cover about the
+    /// same time.
+    fn busy_share(&self, step_ns: u64, core_count: NonZeroU32) -> Option<f64> {
+        let measured = self.cpu_measured_ns as f64;
+        let covers = measured / step_ns as f64;
+        (0.75..=1.25)
+            .contains(&covers)
+            .then(|| self.cpu_ns as f64 / measured / f64::from(core_count.get()))
+    }
+
     fn add_later(&mut self, later: Self) {
         if later.samples == 0 {
             return;
@@ -755,6 +788,27 @@ impl MacUse {
         self.worst_pressure = self.worst_pressure.max(later.worst_pressure);
         self.pressure_samples += later.pressure_samples;
         self.swap_used = later.swap_used;
+    }
+}
+
+impl ContentionUse {
+    fn add_step(&mut self, contention: Option<&Contention>, busy_share: Option<f64>) {
+        let Some(contention) = contention else { return };
+        self.total.add(contention);
+        self.measured_steps += 1;
+        self.highest_slowdown = highest(self.highest_slowdown, contention.slowdown());
+        if let Some(contended) = contention.is_contended(busy_share) {
+            self.judged_steps += 1;
+            self.contended_steps += u32::from(contended);
+        }
+    }
+
+    fn add_later(&mut self, later: &Self) {
+        self.total.add(&later.total);
+        self.measured_steps += later.measured_steps;
+        self.highest_slowdown = highest(self.highest_slowdown, later.highest_slowdown);
+        self.judged_steps += later.judged_steps;
+        self.contended_steps += later.contended_steps;
     }
 }
 
@@ -890,6 +944,7 @@ mod tests {
             footprint: reading(footprint),
             cpu_ns: reading(cpu_seconds * SECOND),
             children_cpu_ns: reading(0),
+            scheduling: None,
         }
     }
 
@@ -906,6 +961,7 @@ mod tests {
             footprint: None,
             cpu_ns: None,
             children_cpu_ns: None,
+            scheduling: None,
             ..process
         }
     }
@@ -2077,6 +2133,7 @@ mod tests {
                     unreachable!()
                 };
                 direct.add_step(awake_ns, scan, &added.groups, usage, &listed_before);
+                direct.contention.add_step(usage.contention.as_ref(), None);
             }
             assert_eq!(minute, None);
             let ended = summaries.add_scan(scan, &added.groups, added.usage.as_ref());
@@ -2106,6 +2163,8 @@ mod tests {
         assert_eq!(direct.workloads[&single(7)].unconfirmed_exits, 1);
         assert_eq!((direct.slow_scans, direct.missed.failed), (1, 1));
         assert_eq!(direct.longest_step_ns, 3 * SECOND);
+        // One step had a missed scan.
+        assert_eq!(direct.contention.measured_steps, 29);
         assert_eq!(minute, Some(direct));
     }
 
@@ -2527,5 +2586,107 @@ mod tests {
         );
         assert_eq!(summary.mac.worst_pressure, Some(Pressure::Normal));
         assert_eq!(summary.mac.swapped_in, 0);
+    }
+
+    /// One process that keeps a core busy, on a Mac with two. Its threads were ready to run for
+    /// this long since the first scan.
+    fn waiting(seconds: u64, runnable_seconds: u64) -> Scan {
+        let mut process = process(BUILD, 10, seconds - START, GB);
+        process.scheduling = Some(crate::process::Scheduling {
+            runnable_ns: runnable_seconds * SECOND,
+            low_priority_ns: 0,
+        });
+        Scan {
+            core_count: NonZeroU32::new(2).unwrap(),
+            ..scan(seconds, vec![process])
+        }
+    }
+
+    #[test]
+    fn contention_is_judged_step_by_step_and_carried_into_minutes() {
+        let mut history = new_history();
+        let (mut windows, mut minutes) = (Vec::new(), Vec::new());
+        let mut busy = [0, 0];
+        for turn in 0..=30 {
+            // Both cores are full in the first three steps of every window. The process has to
+            // wait in the third and fourth, so only the third counts.
+            let step = (turn + 4) % 5;
+            if turn > 0 && step < 3 {
+                busy = busy.map(|busy| busy + 2);
+            }
+            // The last window has no samples to say how busy the Mac was.
+            if turn <= 25 {
+                let sample = sample(turn * 20, busy, 0);
+                history.add_system_sample(sample).unwrap();
+            }
+            // 2 s in a normal step, and 10 s in those two.
+            let waits = (1..=turn).filter(|turn| (turn + 4) % 5 == 2 || (turn + 4) % 5 == 3);
+            let runnable = 2 * turn + 8 * waits.count() as u64;
+            let scan = waiting(START + 2 * turn, runnable);
+            let added = history.add_scan(scan).unwrap();
+            windows.extend(added.summary);
+            minutes.extend(added.minute);
+        }
+
+        assert_eq!(windows.len(), 6);
+        for window in &windows[..5] {
+            let contention = &window.contention;
+            assert_eq!((contention.measured_steps, contention.judged_steps), (5, 5));
+            assert_eq!(contention.contended_steps, 1);
+            assert_eq!(contention.highest_slowdown, Some(5.0));
+            assert_eq!(
+                (contention.total.counted, contention.total.cpu_ns),
+                (5, 10 * SECOND)
+            );
+            // The whole window's slowdown comes from its amounts.
+            assert_eq!(contention.total.runnable_ns, 26 * SECOND);
+            assert_eq!(contention.total.slowdown(), Some(2.6));
+        }
+        // The amounts are still there, but nobody can say whether the Mac was full.
+        let last = &windows[5].contention;
+        assert_eq!((last.measured_steps, last.judged_steps), (5, 0));
+        assert_eq!(
+            (last.contended_steps, last.highest_slowdown),
+            (0, Some(5.0))
+        );
+
+        let [minute] = minutes.try_into().unwrap();
+        let contention = &minute.contention;
+        assert_eq!(
+            (contention.measured_steps, contention.judged_steps),
+            (30, 25)
+        );
+        assert_eq!(
+            (contention.contended_steps, contention.total.counted),
+            (5, 30)
+        );
+        assert_eq!(contention.total.runnable_ns, 6 * 26 * SECOND);
+
+        // The ring kept each step's result, though not what it was made from.
+        let replayed: Vec<_> = history.ring().replay().map(Result::unwrap).collect();
+        let slowdowns = replayed.iter().take(5);
+        let slowdowns = slowdowns.map(|r| r.usage.contention.unwrap().slowdown().unwrap());
+        assert_eq!(slowdowns.collect::<Vec<_>>(), [1.0, 1.0, 5.0, 5.0, 1.0]);
+        assert_eq!(replayed[0].scan.processes[0].scheduling, None);
+    }
+
+    #[test]
+    fn a_step_with_a_missed_scan_has_no_contention() {
+        let mut history = new_history();
+        history.add_scan(waiting(START, 0)).unwrap();
+        history.add_scan(waiting(START + 2, 2)).unwrap();
+        history.add_failed(None);
+        history.add_scan(waiting(START + 6, 20)).unwrap();
+        for seconds in [8, 10] {
+            history
+                .add_scan(waiting(START + seconds, 20 + seconds))
+                .unwrap();
+        }
+        let last = history.add_scan(waiting(START + 12, 40)).unwrap();
+        let window = history.summaries().minute.clone().unwrap();
+        assert!(last.usage.unwrap().contention.is_some());
+        assert_eq!((window.steps, window.contention.measured_steps), (4, 3));
+        // 2 to 6 s isn't in here.
+        assert_eq!(window.contention.total.cpu_ns, 6 * SECOND);
     }
 }

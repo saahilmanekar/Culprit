@@ -21,7 +21,7 @@ use std::time::Duration;
 const MARK: i32 = 0x4355_4C50;
 
 /// Goes up whenever the layout of the database changes.
-const FORMAT: i32 = 1;
+const FORMAT: i32 = 2;
 
 /// Every SQLite database starts with this.
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn refuses_a_format_it_does_not_know() {
-        for format in [0, FORMAT + 1] {
+        for format in [0, FORMAT - 1, FORMAT + 1] {
             let place = Place::new(&format!("format-{format}"));
             // The new number is only in the WAL.
             place.crash_after(&format!("PRAGMA user_version = {format}"));

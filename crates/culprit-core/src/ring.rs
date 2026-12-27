@@ -1,5 +1,6 @@
 use crate::child_cpu::ChildCpu;
 use crate::clock::{Gap, Timestamp, gap};
+use crate::contention::Contention;
 use crate::groups::ProcessGroups;
 use crate::heap_size::HeapSize;
 use crate::process::{ProcessId, Scan};
@@ -64,6 +65,7 @@ struct Block {
     pieces: Box<[Box<[Record]>]>,
     /// Memory used by the parts above that aren't stored in the block itself.
     contents_bytes: usize,
+    contention: Option<Contention>,
     missed_after: Missed,
 }
 
@@ -73,6 +75,8 @@ pub struct StoredScan {
     pub scan: Scan,
     /// As they were worked out when the scan was stored, never again from the scan itself.
     pub groups: ProcessGroups,
+    /// Since the scan before it, also as it was worked out then.
+    pub contention: Option<Contention>,
     pub missed_after: Missed,
 }
 
@@ -168,10 +172,15 @@ impl Ring {
         }
     }
 
-    /// Stores a scan and the groups in it, dropping the oldest ones if there's no room.
+    /// Stores a scan with its groups and the contention before it, dropping the oldest ones if there's no room.
     ///
     /// A scan that's turned away is counted as missed, and doesn't push anything out.
-    pub fn add_scan(&mut self, scan: &Scan, groups: &ProcessGroups) -> Result<(), RingError> {
+    pub fn add_scan(
+        &mut self,
+        scan: &Scan,
+        groups: &ProcessGroups,
+        contention: Option<Contention>,
+    ) -> Result<(), RingError> {
         // Everything that can go wrong is checked before anything is dropped.
         if self
             .last_scan()
@@ -210,6 +219,7 @@ impl Ring {
             exited_during: scan.exited_during.as_slice().into(),
             pieces: records.chunks(PIECE).map(Box::from).collect(),
             contents_bytes,
+            contention,
             missed_after: Missed::default(),
         });
         self.contents_bytes += contents_bytes;
@@ -254,6 +264,7 @@ impl Ring {
             Ok(StoredScan {
                 scan: rebuild(block, &self.table)?,
                 groups: self.table.groups(block.pieces.iter().flatten())?,
+                contention: block.contention,
                 missed_after: block.missed_after,
             })
         })
@@ -503,6 +514,7 @@ mod tests {
             footprint: reading,
             cpu_ns: reading,
             children_cpu_ns: None,
+            scheduling: None,
         }
     }
 
@@ -539,7 +551,7 @@ mod tests {
     }
 
     fn add(ring: &mut Ring, scan: &Scan) -> Result<(), RingError> {
-        ring.add_scan(scan, &groups_in(scan))
+        ring.add_scan(scan, &groups_in(scan), None)
     }
 
     fn system_sample(seconds: u64) -> SystemSample {
@@ -956,14 +968,14 @@ mod tests {
             .into(),
         ];
         for (seconds, groups) in (100..).zip(&groups) {
-            ring.add_scan(&scan(seconds, [1, 2]), groups).unwrap();
+            ring.add_scan(&scan(seconds, [1, 2]), groups, None).unwrap();
         }
         let stored = |ring: &Ring| -> Vec<_> { ring.scans().map(|s| s.unwrap().groups).collect() };
         assert_eq!(stored(&ring), groups);
         check(&ring);
 
         // The first two leave, along with what only they said about the processes.
-        ring.add_scan(&scan(702, [1, 2]), &groups[1]).unwrap();
+        ring.add_scan(&scan(702, [1, 2]), &groups[1], None).unwrap();
         let expected = [&groups[2], &groups[3], &groups[1]].map(Clone::clone);
         assert_eq!(stored(&ring), expected);
         check(&ring);
@@ -988,7 +1000,7 @@ mod tests {
         .into();
         let mut ring = Ring::new(round_up);
         for scan in &scans {
-            ring.add_scan(scan, &stored).unwrap();
+            ring.add_scan(scan, &stored, None).unwrap();
         }
         let exact: Vec<_> = ring.replay().map(|r| r.unwrap().groups).collect();
         let cold: Vec<_> = Replay::cold(ring.scans())
@@ -1003,7 +1015,7 @@ mod tests {
         let id: Arc<str> = "com.example.app".into();
         let groups = [(process(1).id, Group::App(AppId::Bundle(id.clone())))].into();
         let mut ring = Ring::new(round_up);
-        ring.add_scan(&scan(100, [1]), &groups).unwrap();
+        ring.add_scan(&scan(100, [1]), &groups, None).unwrap();
         // Ours, and the one in `groups`.
         assert_eq!(Arc::strong_count(&id), 2);
     }

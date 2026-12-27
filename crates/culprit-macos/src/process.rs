@@ -1,5 +1,7 @@
 use crate::clock;
-use culprit_core::process::{ProcessId, ProcessLimits, ProcessSample, Reading, Scan, Source};
+use culprit_core::process::{
+    ProcessId, ProcessLimits, ProcessSample, Reading, Scan, Scheduling, Source,
+};
 use libproc::kinfo::{KProcInfo, KinfoProc};
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::proc_pid::{self, kproc_info_raw};
@@ -211,18 +213,25 @@ fn read(info: &KinfoProc, timebase: mach_timebase_info_data_t) -> Option<Process
         None => KProcInfo::from(info).comm,
     };
 
-    let (started_awake_ns, footprint, cpu_ns, children_cpu_ns) = match usage {
+    let (started_awake_ns, footprint, cpu_ns, children_cpu_ns, scheduling) = match usage {
         Ok(usage) => {
             let own_ticks = usage.ri_user_time + usage.ri_system_time;
             let children_ticks = usage.ri_child_user_time + usage.ri_child_system_time;
+            let low_priority_ticks = usage.ri_cpu_time_qos_background
+                + usage.ri_cpu_time_qos_maintenance
+                + usage.ri_cpu_time_qos_utility;
             (
                 Some(ticks_to_ns(usage.ri_proc_start_abstime, timebase)),
                 from_rusage(usage.ri_phys_footprint),
                 from_rusage(ticks_to_ns(own_ticks, timebase)),
                 from_rusage(ticks_to_ns(children_ticks, timebase)),
+                Some(Scheduling {
+                    runnable_ns: ticks_to_ns(usage.ri_runnable_time, timebase),
+                    low_priority_ns: ticks_to_ns(low_priority_ticks, timebase),
+                }),
             )
         }
-        Err(error) if still_there(&error, pid) => (None, None, None, None),
+        Err(error) if still_there(&error, pid) => (None, None, None, None, None),
         Err(_) => return None,
     };
 
@@ -238,16 +247,17 @@ fn read(info: &KinfoProc, timebase: mach_timebase_info_data_t) -> Option<Process
         footprint,
         cpu_ns,
         children_cpu_ns,
+        scheduling,
     })
 }
 
 /// Like libproc's `pidrusage`, but keeps macOS's error code.
-fn rusage(pid: i32) -> io::Result<libc::rusage_info_v1> {
+fn rusage(pid: i32) -> io::Result<libc::rusage_info_v4> {
     // SAFETY: it only holds numbers, so all zeros is a valid value.
-    let mut usage: libc::rusage_info_v1 = unsafe { std::mem::zeroed() };
-    // SAFETY: with this version number, macOS writes one `rusage_info_v1` into `usage`.
+    let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: with this version number, macOS writes one `rusage_info_v4` into `usage`.
     let result =
-        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V1, (&raw mut usage).cast()) };
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) };
     if result == 0 {
         Ok(usage)
     } else {
