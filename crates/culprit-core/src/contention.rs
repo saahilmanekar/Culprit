@@ -192,6 +192,7 @@ impl Spent {
 mod tests {
     use super::*;
     use crate::clock::Timestamp;
+    use crate::process::LedgerState;
     use crate::process::{ProcessId, Reading, Scheduling, Source};
     use crate::ring::Missed;
     use std::num::NonZeroU32;
@@ -240,6 +241,7 @@ mod tests {
             core_count: NonZeroU32::new(10).unwrap(),
             processes,
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 
@@ -378,10 +380,15 @@ mod tests {
         // From another macOS call.
         let mut other = busy(1);
         other.cpu_ns = other.cpu_ns.map(|reading| Reading {
-            source: Source::Test,
+            source: Source::Ledger,
             ..reading
         });
-        assert_eq!(between(vec![old(1)], vec![other]).unavailable, 1);
+        assert_eq!(between(vec![old(1)], vec![other.clone()]).unavailable, 1);
+
+        // `ledger` has the CPU of other users' processes, but not how long they waited.
+        other.scheduling = None;
+        let hidden = between(vec![other.clone()], vec![other]);
+        assert_eq!((hidden.unavailable, hidden.counted), (1, 0));
     }
 
     #[test]

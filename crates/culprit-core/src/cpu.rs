@@ -94,6 +94,7 @@ pub fn core_usage(before: &[CoreTicks], after: &[CoreTicks], gap: Gap) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::LedgerState;
     use crate::process::{Reading, Source};
     use std::num::NonZeroU32;
     use std::time::{Duration, SystemTime};
@@ -113,6 +114,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes: processes.to_vec(),
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 
@@ -202,7 +204,7 @@ mod tests {
         let mut other = process(1, 2 * SECOND);
         other.cpu_ns = Some(Reading {
             value: 2 * SECOND,
-            source: Source::Test,
+            source: Source::Ledger,
         });
         let before = scan(100, &[process(1, SECOND)]);
         assert_eq!(rate(&before, &scan(102, &[other])), None);

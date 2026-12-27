@@ -17,13 +17,35 @@ pub struct ProcessId {
 }
 
 /// The macOS call a reading came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
     /// `proc_pid_rusage`, which only works on the user's own processes.
     PidRusage,
-    /// A second source for tests, until there is a real one.
-    #[cfg(test)]
-    Test,
+    /// `ledger`, which also works on other users' processes. Apple doesn't document it.
+    Ledger,
+}
+
+/// Whether `ledger`'s readings were used in a scan. If not, the processes they're for have none.
+///
+/// Memory and CPU are checked apart, because one can be right while the other isn't.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LedgerState {
+    pub memory: LedgerCheck,
+    pub cpu: LedgerCheck,
+}
+
+/// How `ledger` compared with `proc_pid_rusage` on the user's own processes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LedgerCheck {
+    /// This macOS doesn't have it, or gives something else than we expect.
+    #[default]
+    Unavailable,
+    /// There hasn't been enough to compare yet.
+    Unchecked,
+    /// The only one that means its readings were used.
+    Passed,
+    /// They didn't match, so its readings aren't used again until Culprit restarts.
+    Failed,
 }
 
 /// A measured number and where it came from.
@@ -81,6 +103,7 @@ pub struct Scan {
     pub processes: Vec<ProcessSample>,
     /// Processes that were there when the scan started, but exited before we could read them.
     pub exited_during: Vec<ProcessId>,
+    pub ledger: LedgerState,
 }
 
 impl Scan {
@@ -140,6 +163,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes: Vec::new(),
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         };
         assert!(!scan.is_slow());
         scan.took = Duration::from_millis(201);

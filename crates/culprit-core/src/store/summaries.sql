@@ -83,6 +83,14 @@ CREATE TABLE {summaries} (
     contention_invalid INTEGER NOT NULL,
     contention_gone INTEGER NOT NULL,
 
+    -- Whether other users' processes could be measured, at the end. See LedgerCheck.
+    ledger_memory TEXT NOT NULL CHECK (
+        ledger_memory IN ('unavailable', 'unchecked', 'passed', 'failed')
+    ),
+    ledger_cpu TEXT NOT NULL CHECK (
+        ledger_cpu IN ('unavailable', 'unchecked', 'passed', 'failed')
+    ),
+
     -- Saving the same one twice must not count it twice.
     UNIQUE (boot, start_awake_ns)
 ) STRICT;

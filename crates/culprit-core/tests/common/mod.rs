@@ -2,7 +2,7 @@
 //! was really used.
 
 use culprit_core::clock::Timestamp;
-use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
+use culprit_core::process::{LedgerState, ProcessId, ProcessSample, Reading, Scan, Source};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime};
@@ -201,6 +201,13 @@ impl World {
                     source: Source::PidRusage,
                 })
             };
+            // `ledger` measures half of the others, but not their children.
+            let from_ledger = |value| {
+                (!process.readable && pid % 2 == 0 && !failed).then_some(Reading {
+                    value,
+                    source: Source::Ledger,
+                })
+            };
             processes.push(ProcessSample {
                 id,
                 started_awake_ns: process.readable.then_some(started_ns),
@@ -217,8 +224,9 @@ impl World {
                 }),
                 zombie: process.zombie_for.is_some(),
                 // Any number that changes will do.
-                footprint: reading(process.own_ns / 10 + 1),
-                cpu_ns: reading(process.own_ns),
+                footprint: reading(process.own_ns / 10 + 1)
+                    .or(from_ledger(process.own_ns / 10 + 1)),
+                cpu_ns: reading(process.own_ns).or(from_ledger(process.own_ns)),
                 children_cpu_ns: reading(process.children_ns),
                 scheduling: None,
             });
@@ -229,6 +237,7 @@ impl World {
             core_count: NonZeroU32::new(1_000).unwrap(),
             processes,
             exited_during,
+            ledger: LedgerState::default(),
         }
     }
 }

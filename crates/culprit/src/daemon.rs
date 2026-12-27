@@ -5,12 +5,13 @@ use crate::writer::{Stopped, Writer};
 use culprit_core::clock::Timestamp;
 use culprit_core::gaps::RecordingGap;
 use culprit_core::history::History;
-use culprit_core::process::Scan;
+use culprit_core::process::{LedgerCheck, LedgerState, Scan};
 use culprit_core::store::{self, Store, StoreError};
 use culprit_core::summaries::Finished;
 use culprit_macos::allocation::allocated_size;
 use culprit_macos::apps::bundle_id;
-use culprit_macos::{clock, process, signals, system};
+use culprit_macos::process::{self, Scanner};
+use culprit_macos::{clock, signals, system};
 use report::Report;
 use schedule::Schedule;
 use std::fs::{File, TryLockError};
@@ -68,6 +69,7 @@ fn say(text: &str) {
 
 /// Takes the samples and hands on what's finished. Saving happens on the writer's thread.
 struct Recorder {
+    scanner: Scanner,
     history: History,
     writer: Writer,
     /// The last one that was accepted.
@@ -76,17 +78,21 @@ struct Recorder {
     newest: Timestamp,
     problem: Option<String>,
     report: Report,
+    /// In the last scan. Starts as it would be without `ledger`.
+    ledger: LedgerState,
 }
 
 impl Recorder {
     fn new(writer: Writer, now: Timestamp) -> Self {
         Self {
+            scanner: Scanner::new(),
             history: History::new(allocated_size, bundle_id),
             writer,
             last_scan: None,
             newest: now,
             problem: None,
             report: Report::new(Instant::now()),
+            ledger: LedgerState::default(),
         }
     }
 
@@ -102,7 +108,8 @@ impl Recorder {
             self.skip(turn.missed, turn.missed_scans);
             self.take_sample();
             if turn.with_scan {
-                self.add_scan(process::scan());
+                let scan = self.scanner.scan();
+                self.add_scan(scan);
             }
             if !self.check_writer() {
                 return;
@@ -143,6 +150,7 @@ impl Recorder {
             return;
         };
         let (time, took) = (scan.time.clone(), scan.took);
+        self.note_ledger(scan.ledger);
         // If it's turned away, the history has counted it as missed.
         let Ok(added) = self.history.add_scan(scan) else {
             self.report.failed();
@@ -160,6 +168,30 @@ impl Recorder {
         self.writer.add(finished, gap);
         self.newest = time.clone();
         self.last_scan = Some(time);
+    }
+
+    /// Says so when other users' processes can't be measured, or no longer.
+    fn note_ledger(&mut self, now: LedgerState) {
+        let first = self.last_scan.is_none();
+        for (what, before, now) in [
+            ("memory", self.ledger.memory, now.memory),
+            ("CPU", self.ledger.cpu, now.cpu),
+        ] {
+            if now == before && !first {
+                continue;
+            }
+            match now {
+                LedgerCheck::Unavailable => say(&format!(
+                    "This macOS doesn't let us measure the {what} of other users' processes."
+                )),
+                LedgerCheck::Failed => say(&format!(
+                    "The {what} of other users' processes came out wrong, so it's left out until \
+                     Culprit restarts."
+                )),
+                LedgerCheck::Unchecked | LedgerCheck::Passed => {}
+            }
+        }
+        self.ledger = now;
     }
 
     /// Says so when saving stops or starts working. Returns `false` if the writer has crashed,

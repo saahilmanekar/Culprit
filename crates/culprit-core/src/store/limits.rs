@@ -653,14 +653,15 @@ mod tests {
     fn limits_hold_after_reopening() {
         let limits = Limits {
             occupied: 700_000,
-            allocated: 800_000,
+            // One save here adds up to about 120 KB, so it needs more room than that.
+            allocated: 900_000,
             extra: 300_000,
             ..SMALL
         };
         let place = Place::new("limits-reopen");
         for n in 0..40 {
             let mut store = place.open_with(limits);
-            assert_eq!(numbers(&store, "PRAGMA max_page_count"), [800_000 / 4096]);
+            assert_eq!(numbers(&store, "PRAGMA max_page_count"), [900_000 / 4096]);
             // The first ones are small, so the count limit comes first. Then the size does.
             let summary = busy(n * 10, if n < 20 { 5 } else { 1_000 });
             store
@@ -678,8 +679,31 @@ mod tests {
                 assert!(windows + minutes < 8 && windows > 0 && minutes > 0);
             }
             store.close().unwrap();
-            assert!(fs::metadata(place.path()).unwrap().len() <= 800_000);
+            assert!(fs::metadata(place.path()).unwrap().len() <= 900_000);
         }
+
+        // A save that needs more than the file may have fails, and what was there stays. This one
+        // is too big for the room that removing an old one leaves.
+        let too_big = [busy(1_000, 4_000)];
+        let used = fs::metadata(place.path()).unwrap().len() as i64;
+        let mut store = place.open_with(Limits {
+            occupied: used,
+            allocated: used,
+            ..limits
+        });
+        let before = contents(&store);
+        let error = store.save(&too_big, &[]).unwrap_err();
+        assert!(is_disk_full(&error), "{error:?}");
+        assert!(contents(&store) == before);
+        store.close().unwrap();
+        assert_eq!(fs::metadata(place.path()).unwrap().len(), used as u64);
+
+        // It isn't stuck after that.
+        let mut store = place.open_with(limits);
+        assert!(contents(&store) == before);
+        store.save(&[busy(1_000, 1_000)], &[]).unwrap();
+        let newest = numbers(&store, "SELECT max(start_awake_ns) FROM windows");
+        assert_eq!(newest, [1_000]);
 
         // All of it together, with the most that one save or cleanup step was measured to add.
         let Limits {

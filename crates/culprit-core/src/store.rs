@@ -21,7 +21,7 @@ use std::time::Duration;
 const MARK: i32 = 0x4355_4C50;
 
 /// Goes up whenever the layout of the database changes.
-const FORMAT: i32 = 2;
+const FORMAT: i32 = 3;
 
 /// Every SQLite database starts with this.
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";

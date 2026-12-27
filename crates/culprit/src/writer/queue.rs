@@ -349,6 +349,7 @@ pub(super) mod tests {
             rest: None,
             mac: MacUse::default(),
             contention: Default::default(),
+            ledger: Default::default(),
         }
     }
 

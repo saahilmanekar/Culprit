@@ -135,6 +135,7 @@ impl<I: Iterator<Item = Result<StoredScan, RecordError>>> Iterator for Replay<I>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::LedgerState;
     use crate::process::{ProcessSample, Reading, Source};
     use crate::ring::Missed;
     use std::num::NonZeroU32;
@@ -180,6 +181,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes,
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 
