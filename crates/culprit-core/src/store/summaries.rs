@@ -5,7 +5,7 @@ use crate::clock::{Gap, Timestamp};
 use crate::contention::Contention;
 use crate::gaps::RecordingGap;
 use crate::groups::{AppId, Group};
-use crate::process::{ProcessId, Source};
+use crate::process::{LedgerCheck, LedgerState, ProcessId, Source};
 use crate::ring::{Missed, MissedTime, MissedTimes};
 use crate::safe_name::SafeName;
 use crate::summaries::{
@@ -21,19 +21,14 @@ use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 /// Every source there is. See `source_bit`.
-const SOURCES: &[Source] = &[
-    Source::PidRusage,
-    #[cfg(test)]
-    Source::Test,
-];
+const SOURCES: &[Source] = &[Source::PidRusage, Source::Ledger];
 
 /// The number a source has on disk. It says where saved measurements came from, so never change
 /// one or use it for something else. A new source gets the next power of two.
 fn source_bit(source: Source) -> i64 {
     match source {
         Source::PidRusage => 1,
-        #[cfg(test)]
-        Source::Test => 1 << 40,
+        Source::Ledger => 2,
     }
 }
 
@@ -496,6 +491,7 @@ fn summary_columns(summary: &Summary) -> Result<Columns, StoreError> {
         rest,
         mac,
         contention,
+        ledger,
     } = summary;
     let mut columns = Columns::default();
     columns.time("start", start.awake_ns, start.total_ns, start.wall)?;
@@ -609,7 +605,31 @@ fn summary_columns(summary: &Summary) -> Result<Columns, StoreError> {
     columns.add("contention_unavailable", unavailable);
     columns.add("contention_invalid", invalid);
     columns.add("contention_gone", gone);
+
+    let LedgerState { memory, cpu } = *ledger;
+    columns.add("ledger_memory", ledger_text(memory).to_string());
+    columns.add("ledger_cpu", ledger_text(cpu).to_string());
     Ok(columns)
+}
+
+fn ledger_text(check: LedgerCheck) -> &'static str {
+    match check {
+        LedgerCheck::Unavailable => "unavailable",
+        LedgerCheck::Unchecked => "unchecked",
+        LedgerCheck::Passed => "passed",
+        LedgerCheck::Failed => "failed",
+    }
+}
+
+fn read_ledger(row: &Row, column: &str) -> Result<LedgerCheck, StoreError> {
+    let text: String = row.get(column)?;
+    match text.as_str() {
+        "unavailable" => Ok(LedgerCheck::Unavailable),
+        "unchecked" => Ok(LedgerCheck::Unchecked),
+        "passed" => Ok(LedgerCheck::Passed),
+        "failed" => Ok(LedgerCheck::Failed),
+        _ => Err(damaged("unknown ledger check")),
+    }
 }
 
 fn workload_columns(workload: &Workload) -> Result<Columns, StoreError> {
@@ -778,6 +798,10 @@ fn read_summary(row: &Row) -> Result<Summary<SavedWorkload>, StoreError> {
             highest_slowdown: row.get("contention_highest_slowdown")?,
             judged_steps: number(row, "contention_judged_steps")?,
             contended_steps: number(row, "contention_contended_steps")?,
+        },
+        ledger: LedgerState {
+            memory: read_ledger(row, "ledger_memory")?,
+            cpu: read_ledger(row, "ledger_cpu")?,
         },
     })
 }
@@ -968,6 +992,7 @@ pub(super) mod tests {
             rest: None,
             mac: MacUse::default(),
             contention: ContentionUse::default(),
+            ledger: LedgerState::default(),
         }
     }
 
@@ -1006,7 +1031,7 @@ pub(super) mod tests {
                 readings: Readings {
                     taken: first + 13,
                     expected: first + 14,
-                    sources: vec![Source::PidRusage, Source::Test],
+                    sources: vec![Source::PidRusage, Source::Ledger],
                 },
             },
             found_cpu: FoundTotals {
@@ -1173,6 +1198,10 @@ pub(super) mod tests {
             judged_steps: 94,
             contended_steps: 95,
         };
+        summary.ledger = LedgerState {
+            memory: LedgerCheck::Passed,
+            cpu: LedgerCheck::Failed,
+        };
         summary
     }
 
@@ -1259,6 +1288,8 @@ pub(super) mod tests {
                     ("contention_highest_slowdown", Real(93.5)),
                     ("contention_judged_steps", Integer(94)),
                     ("contention_contended_steps", Integer(95)),
+                    ("ledger_memory", Text("passed".to_string())),
+                    ("ledger_cpu", Text("failed".to_string())),
                 ],
             );
             for (kind, n) in [
@@ -1296,7 +1327,7 @@ pub(super) mod tests {
                         ("memory_peak", Integer(n + 12)),
                         ("memory_taken", Integer(n + 13)),
                         ("memory_expected", Integer(n + 14)),
-                        ("memory_sources", Integer((1 << 40) + 1)),
+                        ("memory_sources", Integer(3)),
                         ("credited_ns", Integer(n + 15)),
                         ("credited_since_awake_ns", Integer(n + 16)),
                         ("set_aside_ns", Integer(n + 17)),
@@ -1334,6 +1365,7 @@ pub(super) mod tests {
             rest: summary.rest,
             mac: summary.mac,
             contention: summary.contention,
+            ledger: summary.ledger,
         }
     }
 
@@ -1712,9 +1744,9 @@ pub(super) mod tests {
         store
             .save(&[with(0, "boot", &[Group::System])], &[])
             .unwrap();
-        // 2 isn't a source yet. A newer version could have saved it together with ours.
+        // 4 isn't a source yet. A newer version could have saved it together with ours.
         for change in [
-            "UPDATE window_rows SET cpu_sources = 3",
+            "UPDATE window_rows SET cpu_sources = 5",
             "UPDATE window_rows SET cpu_sources = 1, windows = -1",
             "UPDATE window_rows SET windows = 1, memory_taken = 1 << 40",
         ] {

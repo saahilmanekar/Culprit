@@ -397,7 +397,7 @@ pub(crate) mod tests {
     use culprit_core::clock::Timestamp;
     use culprit_core::groups::{AppId, Group};
     use culprit_core::history::History;
-    use culprit_core::process::Scan;
+    use culprit_core::process::{LedgerState, Scan};
     use culprit_core::store::MOST_GAPS;
     use culprit_core::summaries::Workload;
     use std::collections::{BTreeSet, HashSet};
@@ -1151,6 +1151,7 @@ pub(crate) mod tests {
             core_count: 8.try_into().unwrap(),
             processes: Vec::new(),
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 

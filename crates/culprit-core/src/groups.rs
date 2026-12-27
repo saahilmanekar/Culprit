@@ -262,6 +262,7 @@ fn app_folder(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::LedgerState;
     use crate::process::{Reading, Source};
     use std::cell::RefCell;
     use std::num::NonZeroU32;
@@ -356,6 +357,7 @@ mod tests {
                 core_count: NonZeroU32::new(8).unwrap(),
                 processes: processes.to_vec(),
                 exited_during: exited_during.to_vec(),
+                ledger: LedgerState::default(),
             };
             self.sessions = self.sessions.advance(&scan);
             let (next, groups) = self.groups.advance(&scan, &self.sessions, &|folder| {

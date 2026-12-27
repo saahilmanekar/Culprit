@@ -200,6 +200,7 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::LedgerState;
     use crate::process::ProcessSample;
     use std::num::NonZeroU32;
     use std::time::{Duration, SystemTime};
@@ -289,6 +290,7 @@ mod tests {
                 core_count: NonZeroU32::new(8).unwrap(),
                 processes: processes.to_vec(),
                 exited_during: exited_during.to_vec(),
+                ledger: LedgerState::default(),
             });
             let ids = processes.iter().map(|process| process.id);
             ids.filter_map(|id| Some((id, self.sessions.session_of(id)?.root)))

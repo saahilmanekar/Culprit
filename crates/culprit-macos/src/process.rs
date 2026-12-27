@@ -1,4 +1,5 @@
 use crate::clock;
+use crate::ledger::{self, Amounts, Ledger};
 use culprit_core::process::{
     ProcessId, ProcessLimits, ProcessSample, Reading, Scan, Scheduling, Source,
 };
@@ -19,8 +20,35 @@ const ZOMBIE: i8 = 5;
 /// How many processes to make room for. If there are more, we try the next size.
 const LIST_SIZES: [usize; 4] = [1_000, 4_000, 16_000, 64_000];
 
-/// Reads every running process.
+/// Reads every running process. It learns whether `ledger` can be trusted as it goes, so keep
+/// using the same one.
+pub struct Scanner {
+    ledger: Ledger,
+}
+
+impl Scanner {
+    pub fn new() -> Self {
+        let ledger = Ledger::open(ledger::CALL);
+        Self { ledger }
+    }
+
+    pub fn scan(&mut self) -> io::Result<Scan> {
+        scan_with(&mut self.ledger)
+    }
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reads every running process, without `ledger`. Other users' processes have no readings.
 pub fn scan() -> io::Result<Scan> {
+    scan_with(&mut Ledger::unavailable())
+}
+
+fn scan_with(ledger: &mut Ledger) -> io::Result<Scan> {
     // This clock pauses during sleep, like the awake clock.
     let started = Instant::now();
     let time = clock::now().ok_or_else(|| io::Error::other("couldn't read the clocks"))?;
@@ -32,20 +60,24 @@ pub fn scan() -> io::Result<Scan> {
     let mut listed = list()?;
     sort_parents_first(&mut listed);
 
+    let ledger_state = ledger.state();
+    ledger.start_scan(started);
     let mut processes = Vec::new();
     let mut exited_during = Vec::new();
     for info in &listed {
-        match read(info, timebase) {
+        match read(info, timebase, ledger) {
             Some(sample) => processes.push(sample),
             None => exited_during.push(id_from(info)),
         }
     }
+    ledger.finish_scan(started);
     Ok(Scan {
         time,
         took: started.elapsed(),
         core_count,
         processes,
         exited_during,
+        ledger: ledger_state,
     })
 }
 
@@ -194,7 +226,11 @@ fn id_from(info: &KinfoProc) -> ProcessId {
 }
 
 /// Reads one process, or returns `None` if it has exited since it was listed.
-fn read(info: &KinfoProc, timebase: mach_timebase_info_data_t) -> Option<ProcessSample> {
+fn read(
+    info: &KinfoProc,
+    timebase: mach_timebase_info_data_t,
+    ledger: &mut Ledger,
+) -> Option<ProcessSample> {
     let pid = info.kp_proc.p_pid;
     let usage = rusage(pid);
     let name = match &usage {
@@ -220,15 +256,38 @@ fn read(info: &KinfoProc, timebase: mach_timebase_info_data_t) -> Option<Process
             let low_priority_ticks = usage.ri_cpu_time_qos_background
                 + usage.ri_cpu_time_qos_maintenance
                 + usage.ri_cpu_time_qos_utility;
+            let own_ns = ticks_to_ns(own_ticks, timebase);
+            // Right away, so there's little time for anything to change in between.
+            ledger.compare(
+                id_from(info),
+                Amounts {
+                    footprint: usage.ri_phys_footprint,
+                    cpu_ns: own_ns,
+                },
+            );
             (
                 Some(ticks_to_ns(usage.ri_proc_start_abstime, timebase)),
                 from_rusage(usage.ri_phys_footprint),
-                from_rusage(ticks_to_ns(own_ticks, timebase)),
+                from_rusage(own_ns),
                 from_rusage(ticks_to_ns(children_ticks, timebase)),
                 Some(Scheduling {
                     runnable_ns: ticks_to_ns(usage.ri_runnable_time, timebase),
                     low_priority_ns: ticks_to_ns(low_priority_ticks, timebase),
                 }),
+            )
+        }
+        Err(error) if is_hidden(&error) => {
+            let (footprint, cpu_ns) = ledger.trusted(pid);
+            let reading = |value| Reading {
+                value,
+                source: Source::Ledger,
+            };
+            (
+                None,
+                footprint.map(reading),
+                cpu_ns.map(reading),
+                None,
+                None,
             )
         }
         Err(error) if still_there(&error, pid) => (None, None, None, None, None),
@@ -285,7 +344,7 @@ fn from_rusage(value: u64) -> Option<Reading> {
 
 /// macOS reports CPU time in clock ticks, not nanoseconds.
 /// One tick is `numer / denom` nanoseconds: 125/3 on Apple silicon, 1/1 on Intel.
-fn timebase() -> mach_timebase_info_data_t {
+pub(crate) fn timebase() -> mach_timebase_info_data_t {
     let mut timebase = mach_timebase_info_data_t::default();
     // SAFETY: macOS only writes the two numbers into the struct we pass in.
     let result = unsafe { mach_timebase_info(&mut timebase) };

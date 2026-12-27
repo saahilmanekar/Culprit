@@ -1,5 +1,5 @@
 use crate::agents::agent_of;
-use crate::process::{ProcessId, ProcessSample, Reading};
+use crate::process::{ProcessId, ProcessSample, Reading, Source};
 use std::collections::HashMap;
 
 /// A sum over the processes we could read.
@@ -9,6 +9,8 @@ pub struct Total {
     pub amount: Option<u64>,
     /// How many processes the amount covers.
     pub measured: usize,
+    /// How many of those `ledger` measured. If it's only some, the amount is a mix.
+    pub from_ledger: usize,
 }
 
 impl Total {
@@ -16,6 +18,7 @@ impl Total {
         if let Some(reading) = reading {
             self.amount = Some(self.amount.unwrap_or(0) + reading.value);
             self.measured += 1;
+            self.from_ledger += usize::from(reading.source == Source::Ledger);
         }
     }
 }
@@ -107,7 +110,6 @@ impl<'a> ProcessTree<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process::Source;
 
     fn process(name: &str, pid: i32, parent_pid: i32, started_at_us: u64) -> ProcessSample {
         ProcessSample {
@@ -244,16 +246,36 @@ mod tests {
             footprint: Total {
                 amount: Some(1_305),
                 measured: 3,
+                from_ledger: 0,
             },
             cpu_ns: Total {
                 amount: Some(41),
                 measured: 3,
+                from_ledger: 0,
             },
         };
         assert_eq!(
             tree.session_totals(),
             HashMap::from([(claude.id, expected)])
         );
+    }
+
+    #[test]
+    fn a_total_says_how_much_of_it_came_from_ledger() {
+        let claude = using(400, 10, agent(60, 1, 200));
+        let mut sudo = using(900, 30, process("sudo", 65, 60, 300));
+        sudo.footprint.as_mut().unwrap().source = Source::Ledger;
+        sudo.cpu_ns = None;
+        let tree = ProcessTree::new([&claude, &sudo]);
+
+        let totals = &tree.session_totals()[&claude.id];
+        let mixed = Total {
+            amount: Some(1_300),
+            measured: 2,
+            from_ledger: 1,
+        };
+        assert_eq!(totals.footprint, mixed);
+        assert_eq!((totals.cpu_ns.measured, totals.cpu_ns.from_ledger), (1, 0));
     }
 
     #[test]
@@ -300,10 +322,12 @@ mod tests {
             footprint: Total {
                 amount: Some(1_325),
                 measured: 4,
+                from_ledger: 0,
             },
             cpu_ns: Total {
                 amount: Some(43),
                 measured: 4,
+                from_ledger: 0,
             },
         };
         assert_eq!(tree.session_totals()[&claude.id], expected);
@@ -362,10 +386,12 @@ mod tests {
         let zero = Total {
             amount: Some(0),
             measured: 1,
+            from_ledger: 0,
         };
         let unavailable = Total {
             amount: None,
             measured: 0,
+            from_ledger: 0,
         };
         let totals = tree.session_totals();
         assert_eq!(totals[&zero_memory.id].footprint, zero);

@@ -141,6 +141,7 @@ impl History {
 mod tests {
     use super::*;
     use crate::groups::{AppId, Group};
+    use crate::process::LedgerState;
     use crate::process::{ProcessId, ProcessSample, Reading, Source};
     use crate::replay::Replay;
     use crate::ring::RecordError;
@@ -191,6 +192,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes: processes.to_vec(),
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 

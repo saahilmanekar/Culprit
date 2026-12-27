@@ -3,7 +3,7 @@ use crate::clock::{Gap, Timestamp, gap};
 use crate::contention::Contention;
 use crate::groups::ProcessGroups;
 use crate::heap_size::HeapSize;
-use crate::process::{ProcessId, Scan};
+use crate::process::{LedgerState, ProcessId, Scan};
 use crate::records::{IdentityTable, Record};
 use crate::replay::Replay;
 use crate::system::{CoreTicks, SystemSample};
@@ -66,6 +66,7 @@ struct Block {
     /// Memory used by the parts above that aren't stored in the block itself.
     contents_bytes: usize,
     contention: Option<Contention>,
+    ledger: LedgerState,
     missed_after: Missed,
 }
 
@@ -220,6 +221,7 @@ impl Ring {
             pieces: records.chunks(PIECE).map(Box::from).collect(),
             contents_bytes,
             contention,
+            ledger: scan.ledger,
             missed_after: Missed::default(),
         });
         self.contents_bytes += contents_bytes;
@@ -444,6 +446,7 @@ fn rebuild(block: &Block, table: &IdentityTable) -> Result<Scan, RecordError> {
         core_count: block.core_count,
         processes: table.unpack(block.pieces.iter().flatten())?,
         exited_during: block.exited_during.to_vec(),
+        ledger: block.ledger,
     })
 }
 
@@ -525,6 +528,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes: processes.into_iter().map(process).collect(),
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 

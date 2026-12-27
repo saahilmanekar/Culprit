@@ -318,8 +318,7 @@ fn pack_reading(reading: Option<Reading>) -> (u64, u8) {
     };
     let source = match reading.source {
         Source::PidRusage => 1,
-        #[cfg(test)]
-        Source::Test => 255,
+        Source::Ledger => 2,
     };
     (reading.value, source)
 }
@@ -328,8 +327,7 @@ fn unpack_reading(value: u64, source: u8) -> Result<Option<Reading>, RecordError
     let source = match source {
         0 => return Ok(None),
         1 => Source::PidRusage,
-        #[cfg(test)]
-        255 => Source::Test,
+        2 => Source::Ledger,
         unknown => return Err(RecordError::UnknownSource(unknown)),
     };
     Ok(Some(Reading { value, source }))
@@ -341,6 +339,7 @@ mod tests {
     use crate::child_cpu::{ChildCpu, FoundCpu};
     use crate::clock::Timestamp;
     use crate::cpu::process_rates;
+    use crate::process::LedgerState;
     use crate::process::Scan;
     use std::num::NonZeroU32;
     use std::time::{Duration, SystemTime};
@@ -397,6 +396,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes,
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 
@@ -425,7 +425,7 @@ mod tests {
         let mut table = table();
         let other = Some(Reading {
             value: 7,
-            source: Source::Test,
+            source: Source::Ledger,
         });
         // Every reading takes each kind in turn, so mixing two of them up can't go unnoticed.
         let kinds = [None, reading(0), other];
@@ -542,13 +542,13 @@ mod tests {
         }
 
         let (mut footprint, mut cpu, mut children) = (good, good, good);
-        footprint.footprint_source = 2;
-        cpu.cpu_source = 2;
-        children.children_cpu_source = 2;
+        footprint.footprint_source = 3;
+        cpu.cpu_source = 3;
+        children.children_cpu_source = 3;
         for bad in [footprint, cpu, children] {
             assert_eq!(
                 table.unpack(&[good, bad]),
-                Err(RecordError::UnknownSource(2))
+                Err(RecordError::UnknownSource(3))
             );
         }
     }

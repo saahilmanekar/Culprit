@@ -283,6 +283,7 @@ fn counters_of(process: &ProcessSample) -> Option<Counters> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::LedgerState;
     use crate::process::{Reading, Source};
     use std::time::{Duration, SystemTime};
 
@@ -345,6 +346,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes: all,
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 
@@ -616,7 +618,7 @@ mod tests {
         let mut mixed = claude(6 * SECOND);
         mixed.cpu_ns = Some(Reading {
             value: 0,
-            source: Source::Test,
+            source: Source::Ledger,
         });
         let mut session = Session::new(&scan(100, &[claude(5 * SECOND)]));
         assert_eq!(session.next(&scan(102, &[mixed])), None);

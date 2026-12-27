@@ -8,7 +8,7 @@ use culprit_core::agents::agent_of;
 use culprit_core::child_cpu::FoundCpu;
 use culprit_core::clock::{Gap, Timestamp};
 use culprit_core::groups::{AppId, Group, Groups, ProcessGroups};
-use culprit_core::process::{ProcessId, ProcessSample, Reading, Scan, Source};
+use culprit_core::process::{LedgerState, ProcessId, ProcessSample, Reading, Scan, Source};
 use culprit_core::ring::{Missed, Ring};
 use culprit_core::sessions::{Session, Sessions};
 use culprit_core::summaries::{Finished, Summaries};
@@ -137,6 +137,7 @@ fn fill(name: &str, count: u64, new: u64, scans: u64, path: &str, group: &Group)
             core_count: NonZeroU32::new(10).unwrap(),
             processes: (first..first + count).map(|n| process(n, path)).collect(),
             exited_during: vec![process(first, path).id; 3],
+            ledger: LedgerState::default(),
         };
         let ids = scan.processes.iter().map(|p| p.id);
         let groups: ProcessGroups = ids.map(|id| (id, group.clone())).collect();
@@ -238,6 +239,7 @@ fn session_and_group_memory_is_counted_right() {
                 })
                 .collect(),
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         };
         sessions = sessions.advance(&scan);
         let counted_sessions = sessions.retained_bytes(allocated_size) - size_of::<Sessions>();
@@ -274,6 +276,7 @@ fn summarize(name: &str, count: u64, new: u64, folder: &str, small: bool) {
             core_count: NonZeroU32::new(10).unwrap(),
             processes: (first..first + count).map(|n| process(n, "")).collect(),
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         };
         // Half stand alone, which takes the most rows, and the rest are in ever new apps.
         let groups: ProcessGroups = (first..first + count)

@@ -5,7 +5,7 @@ use crate::cpu::core_usage;
 use crate::groups::{Group, ProcessGroups};
 use crate::heap_size::HeapSize;
 use crate::memory::memory_rates;
-use crate::process::{ProcessId, ProcessSample, Scan, Source};
+use crate::process::{LedgerState, ProcessId, ProcessSample, Scan, Source};
 use crate::ring::Missed;
 use crate::safe_name::SafeName;
 use crate::system::{CoreTicks, Pressure, SystemSample};
@@ -112,6 +112,8 @@ pub struct Summary<W: Eq + Hash = Group> {
     pub rest: Option<Rest>,
     pub mac: MacUse,
     pub contention: ContentionUse,
+    /// In the last scan. It says why other users' processes have readings or not.
+    pub ledger: LedgerState,
 }
 
 /// Workloads that lost their own row, all together. Their usage is all here, but not who used
@@ -200,7 +202,7 @@ pub struct MemoryUse {
 pub struct Readings {
     pub taken: u32,
     pub expected: u32,
-    /// Each source that was used, once.
+    /// Each source that was used, once, in the order they're listed in `Source`.
     pub sources: Vec<Source>,
 }
 
@@ -415,12 +417,38 @@ impl Summary {
             rest: None,
             mac: MacUse::default(),
             contention: ContentionUse::default(),
+            ledger: LedgerState::default(),
         }
     }
 
     /// The length of all steps together. The Mac was awake for all of it.
     pub fn covered_ns(&self) -> u64 {
         self.end.awake_ns - self.start.awake_ns
+    }
+
+    /// About how many cores were busy with something that isn't in any row's own CPU.
+    ///
+    /// It isn't a measurement of hidden processes. It also has whatever ran between two scans,
+    /// what macOS did outside any process, and the differences between how the Mac and its
+    /// processes are measured, which can even make it zero when something is missing. `None` if
+    /// the Mac wasn't measured for at least half of the time.
+    pub fn unaccounted_cores(&self) -> Option<f64> {
+        let covered_ns = self.covered_ns();
+        if covered_ns == 0 || self.mac.cpu_measured_ns < covered_ns / 2 {
+            return None;
+        }
+        let together = [
+            self.other.as_ref(),
+            self.unmeasured.as_ref(),
+            self.rest.as_ref().map(|rest| &rest.totals),
+        ];
+        let rows = self
+            .workloads
+            .values()
+            .chain(together.into_iter().flatten());
+        let measured_ns: u64 = rows.map(|row| row.cpu.ns).sum();
+        let whole_mac = self.mac.cpu_ns as f64 / self.mac.cpu_measured_ns as f64;
+        Some((whole_mac - measured_ns as f64 / covered_ns as f64).max(0.0))
     }
 
     /// Whether every step was a normal one. If not, don't treat this as strong evidence.
@@ -476,6 +504,7 @@ impl Summary {
         }
         self.mac.add_later(later.mac.clone());
         self.contention.add_later(&later.contention);
+        self.ledger = later.ledger;
     }
 
     fn add_step(
@@ -487,6 +516,7 @@ impl Summary {
         listed_before: &[Listed],
     ) {
         self.end = scan.time.clone();
+        self.ledger = scan.ledger;
         self.steps += 1;
         self.continuous_steps += u32::from(usage.interval.is_continuous());
         self.longest_step_ns = self.longest_step_ns.max(awake_ns);
@@ -873,6 +903,7 @@ impl Readings {
     fn add_source(&mut self, source: Source) {
         if !self.sources.contains(&source) {
             self.sources.push(source);
+            self.sources.sort_unstable();
         }
     }
 }
@@ -912,7 +943,7 @@ mod tests {
     use super::*;
     use crate::groups::AppId;
     use crate::history::History;
-    use crate::process::Reading;
+    use crate::process::{LedgerCheck, Reading};
     use crate::system::{Memory, MemoryCounters, MemoryGauges};
     use std::time::{Duration, SystemTime};
 
@@ -966,6 +997,21 @@ mod tests {
         }
     }
 
+    /// Another user's process, which only `ledger` can measure.
+    fn hidden(path: &str, pid: i32, cpu_seconds: u64, footprint: u64) -> ProcessSample {
+        let from_ledger = |value| {
+            Some(Reading {
+                value,
+                source: Source::Ledger,
+            })
+        };
+        ProcessSample {
+            footprint: from_ledger(footprint),
+            cpu_ns: from_ledger(cpu_seconds * SECOND),
+            ..unreadable(process(path, pid, 0, 0))
+        }
+    }
+
     fn scan(seconds: u64, processes: Vec<ProcessSample>) -> Scan {
         Scan {
             time: Timestamp {
@@ -978,6 +1024,7 @@ mod tests {
             core_count: NonZeroU32::new(8).unwrap(),
             processes,
             exited_during: Vec::new(),
+            ledger: LedgerState::default(),
         }
     }
 
@@ -1241,22 +1288,20 @@ mod tests {
         let summary = only_summary(
             (0..6)
                 .map(|turn| {
-                    let mut other = process(BUILD, 11, turn, GB);
-                    for reading in [&mut other.cpu_ns, &mut other.footprint] {
-                        reading.as_mut().unwrap().source = Source::Test;
-                    }
-                    scan(START + 2 * turn, vec![process(BUILD, 10, turn, GB), other])
+                    // Whichever comes first, the order is always the same.
+                    let ours = process(BUILD, 11, turn, GB);
+                    scan(START + 2 * turn, vec![hidden(BUILD, 10, turn, GB), ours])
                 })
                 .collect(),
         );
         let build = &summary.workloads[&build()];
         assert_eq!(
             build.cpu.readings.sources,
-            [Source::PidRusage, Source::Test]
+            [Source::PidRusage, Source::Ledger]
         );
         assert_eq!(
             build.memory.readings.sources,
-            [Source::PidRusage, Source::Test]
+            [Source::PidRusage, Source::Ledger]
         );
     }
 
@@ -1958,7 +2003,7 @@ mod tests {
             first_ns += ms * MS;
             second_ns += second_ms * MS;
             let mut first = with_cpu(first_ns, app(1_050, mb * MB));
-            first.footprint.as_mut().unwrap().source = Source::Test;
+            first.footprint.as_mut().unwrap().source = Source::Ledger;
             processes.push(first);
             if (2..4).contains(&turn) {
                 let second = with_cpu(second_ns, app(1_051, second_mb * MB));
@@ -2586,6 +2631,96 @@ mod tests {
         );
         assert_eq!(summary.mac.worst_pressure, Some(Pressure::Normal));
         assert_eq!(summary.mac.swapped_in, 0);
+    }
+
+    #[test]
+    fn a_process_that_ledger_starts_or_stops_measuring_has_no_rate_in_between() {
+        // Our own call and ledger's can't be subtracted either.
+        let summary = only_summary(vec![
+            scan(START, vec![unreadable(process(BUILD, 10, 0, 0))]),
+            scan(START + 2, vec![hidden(BUILD, 10, 50, GB)]),
+            scan(START + 4, vec![hidden(BUILD, 10, 52, GB)]),
+            scan(START + 6, vec![unreadable(process(BUILD, 10, 0, 0))]),
+            scan(START + 8, vec![hidden(BUILD, 10, 56, GB)]),
+            scan(START + 10, vec![process(BUILD, 10, 90, GB)]),
+        ]);
+        let build = &summary.workloads[&build()];
+        assert_eq!(
+            (build.cpu.ns, build.cpu.measured_ns),
+            (2 * SECOND, 2 * SECOND)
+        );
+        assert_eq!(
+            (build.cpu.readings.taken, build.cpu.readings.expected),
+            (1, 5)
+        );
+        assert_eq!(build.memory.readings.taken, 4);
+    }
+
+    #[test]
+    fn the_ledger_check_goes_from_the_last_scan_into_every_summary() {
+        let state = |memory, cpu| LedgerState { memory, cpu };
+        let (unchecked, passed, failed) = (
+            LedgerCheck::Unchecked,
+            LedgerCheck::Passed,
+            LedgerCheck::Failed,
+        );
+        let mut history = new_history();
+        let (mut windows, mut minutes) = (Vec::new(), Vec::new());
+        for turn in 0..=30 {
+            let ledger = match turn {
+                0..=4 => state(unchecked, unchecked),
+                5..=28 => state(passed, unchecked),
+                _ => state(passed, failed),
+            };
+            let scan = Scan {
+                ledger,
+                ..scan(START + 2 * turn, vec![process(BUILD, 10, turn, GB)])
+            };
+            let added = history.add_scan(scan).unwrap();
+            windows.extend(added.summary);
+            minutes.extend(added.minute);
+        }
+        let found: Vec<_> = windows.iter().map(|window| window.ledger).collect();
+        assert_eq!(found[..5], [state(passed, unchecked); 5]);
+        assert_eq!(found[5], state(passed, failed));
+        assert_eq!(minutes[0].ledger, state(passed, failed));
+        let stored = history.ring().scans().last().unwrap().unwrap();
+        assert_eq!(stored.scan.ledger, state(passed, failed));
+    }
+
+    #[test]
+    fn unaccounted_cpu_is_what_no_row_has() {
+        // Two processes with their own row, and small ones that are put together. They use two
+        // cores and a tenth, and the Mac was busy with 3.5.
+        let mut summary = only_summary(
+            (0..6)
+                .map(|turn| {
+                    let mut small = process("/usr/local/bin/small", 12, 0, 1);
+                    small.cpu_ns = reading(turn * SECOND / 5);
+                    let processes = vec![
+                        process(BUILD, 10, 2 * turn, GB),
+                        hidden("/usr/libexec/helper", 11, 2 * turn, GB),
+                        small,
+                    ];
+                    scan(START + 2 * turn, processes)
+                })
+                .collect(),
+        );
+        // Nothing says how busy the Mac was.
+        assert_eq!(summary.unaccounted_cores(), None);
+
+        summary.mac.cpu_ns = 28 * SECOND;
+        summary.mac.cpu_measured_ns = 8 * SECOND;
+        let unaccounted = summary.unaccounted_cores().unwrap();
+        assert!((unaccounted - 1.4).abs() < 1e-9, "{unaccounted}");
+
+        // The two are measured differently, so the processes can come out higher.
+        summary.mac.cpu_ns = 8 * SECOND;
+        assert_eq!(summary.unaccounted_cores(), Some(0.0));
+
+        // Too little of the time.
+        summary.mac.cpu_measured_ns = 4 * SECOND;
+        assert_eq!(summary.unaccounted_cores(), None);
     }
 
     /// One process that keeps a core busy, on a Mac with two. Its threads were ready to run for
