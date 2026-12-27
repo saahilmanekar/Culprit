@@ -53,7 +53,7 @@ impl Contention {
     /// from the totals, not from each process's own ratio. `None` if none were counted. It can be slightly under 1, because macOS doesn't update both
     /// numbers at exactly the same moment.
     pub fn slowdown(&self) -> Option<f64> {
-        (self.cpu_ns > 0).then(|| self.runnable_ns as f64 / self.cpu_ns as f64)
+        (self.cpu_ns > 0).then_some(self.runnable_ns as f64 / self.cpu_ns as f64)
     }
 
     /// Whether the CPU was nearly full and programs were waiting for it. `busy_share` is how much
